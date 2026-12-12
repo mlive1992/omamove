@@ -27,6 +27,7 @@
 #include "packmodel.h"
 #include "packagereader.h"
 #include "pathrewrite.h"
+#include "age.h"
 #include "restore.h"
 #include "restoreflow.h"
 #include "restoresteps.h"
@@ -218,7 +219,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
 
 // A package with every kind of step in it: personal files, settings, a theme
 // made by hand, a web app's icon, and lists to reinstall.
-QString packForSteps(const QString &dir, QStringList *items) {
+QString packForSteps(const QString &dir, QStringList *items, const QString &password = {}) {
     const QString old = dir + "/home/alex";
     QList<Scanner::Item> packed = makePackHome(old);
     put(old, ".config/omarchy/themes/mine/colors.toml", "accent = \"#ffffff\"\n");
@@ -247,6 +248,16 @@ QString packForSteps(const QString &dir, QStringList *items) {
     packed << mine << icons << monitors;
     PackageWriter::Options options = packOptions(old, dir + "/package");
     options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}};
+    options.password = password;
+    if (!password.isEmpty()) {
+        put(old, ".ssh/id_ed25519", "secret\n");
+        Scanner::Item ssh;
+        ssh.id = "secrets.ssh";
+        ssh.group = "secrets";
+        ssh.travel = "copy";
+        ssh.tree = ".ssh";
+        packed << ssh;
+    }
     options.report = {
         {"packages.txt", "steam\nghost\ngit\n"},
         {"aur.txt", "yay-thing\n"},
@@ -558,7 +569,7 @@ private slots:
         backend.setProperty("passwordAgain", "one");
         QCOMPARE(backend.packBlocker(), QString("Tick “I've saved this password” to go on."));
         backend.setProperty("passwordSaved", true);
-        QVERIFY(backend.packBlocker().startsWith("Encrypted packages"));  // not built yet (§11c)
+        QCOMPARE(backend.packBlocker(), QString());
         backend.model()->setEncrypted(false);
 
         backend.pack();
@@ -1266,6 +1277,117 @@ private slots:
         qputenv("PATH", path);
     }
 
+    void ageLocksAKeyAndStreamsThroughIt() {
+        QVERIFY2(Age::available(), "age is needed: omarchy-pkg-add age");
+        QTemporaryDir dir;
+        QString error;
+        Age::Key key = Age::generate(&error);
+        QVERIFY2(key.recipient.startsWith("age1"), qPrintable(error));
+
+        // The password goes through age's terminal prompt, both times when locking.
+        const QString keyFile = dir.filePath("p.omamove.key");
+        QVERIFY2(Age::lock(key.identity, "correct horse ✓", keyFile, &error), qPrintable(error));
+        QVERIFY(Age::isEncrypted(keyFile));
+        QVERIFY(!readFile(keyFile).contains("AGE-SECRET-KEY"));
+        bool wrong = false;
+        QVERIFY(Age::unlock(keyFile, "battery staple", &error, &wrong).isEmpty());
+        QVERIFY(wrong);
+        QCOMPARE(Age::unlock(keyFile, "correct horse ✓", &error, &wrong), key.identity);
+
+        // Streams in and out, and a changed byte fails the whole read.
+        QByteArray plain(3 << 20, Qt::Uninitialized);
+        QRandomGenerator(3).fillRange(reinterpret_cast<quint32 *>(plain.data()), plain.size() / 4);
+        QFile out(dir.filePath("part"));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        Age::Encrypter encrypter(key.recipient, [&](const QByteArray &bytes) { return out.write(bytes) == bytes.size(); });
+        for (qsizetype at = 0; at < plain.size(); at += 1 << 20)
+            QVERIFY(encrypter.write(plain.constData() + at, 1 << 20));
+        QVERIFY(encrypter.finish());
+        out.close();
+        const auto decrypt = [&](const QString &path, qint64 *last) {
+            Age::Decrypter decrypter(path, key.identity);
+            QByteArray back, buffer(1 << 16, Qt::Uninitialized);
+            for (qint64 n; (n = decrypter.read(buffer.data(), buffer.size())) > 0;)
+                back.append(buffer.constData(), n);
+            *last = decrypter.read(buffer.data(), buffer.size());
+            return back;
+        };
+        qint64 last = 0;
+        QCOMPARE(decrypt(out.fileName(), &last), plain);
+        QCOMPARE(last, 0);
+        QByteArray damaged = readFile(out.fileName());
+        damaged[damaged.size() / 2] = char(damaged[damaged.size() / 2] ^ 1);
+        write(dir.filePath("damaged"), damaged);
+        decrypt(dir.filePath("damaged"), &last);
+        QCOMPARE(last, -1);
+    }
+
+    void encryptedPackageRoundTrip() {
+        QVERIFY2(Age::available(), "age is needed: omarchy-pkg-add age");
+        QTemporaryDir dir;
+        const QString old = dir.filePath("home/alex");
+        QList<Scanner::Item> items = makePackHome(old);
+        put(old, ".ssh/id_ed25519", "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n");
+        Scanner::Item ssh;
+        ssh.id = "secrets.ssh";
+        ssh.group = "secrets";
+        ssh.travel = "copy";
+        ssh.tree = ".ssh";
+        items << ssh;
+        PackageWriter::Options options = packOptions(old, dir.filePath("package"));
+        options.header.insert("home", old);
+        options.password = "open sesame";
+
+        // Stopped after the first part, then carried on with no password: only the public key is kept.
+        int calls = 0;
+        options.progress = [&](qint64, qint64) { return ++calls < 30; };
+        QCOMPARE(PackageWriter::pack(items, options).status, PackageWriter::Result::Cancelled);
+        QVERIFY(QFileInfo::exists(dir.filePath("package/test-2026-12-12.omamove.key")));
+        QVERIFY(!readFile(dir.filePath("package/test-2026-12-12.omamove.progress")).contains("AGE-SECRET-KEY"));
+        options.password.clear();
+        options.progress = {};
+        const PackageWriter::Result packed = PackageWriter::pack(items, options);
+        QVERIFY2(packed.status == PackageWriter::Result::Done, qPrintable(packed.error));
+        QVERIFY(packed.parts > 1);
+
+        // Nothing readable without the password: not the parts, not the index.
+        const QString index = dir.filePath("package/test-2026-12-12.omamove");
+        for (const QString &file : QDir(dir.filePath("package")).entryList({"test-2026-12-12.omamove*"}))
+            QVERIFY2(Age::isEncrypted(dir.filePath("package/" + file)), qPrintable(file));
+        QVERIFY(readFile(dir.filePath("package/README.txt")).contains("age -d -o /dev/shm/omamove.key"));
+        QVERIFY(PackageReader::open(index).locked());
+        bool wrong = false;
+        QVERIFY(!PackageReader::unlock(index, "open sesame!", &wrong).ok());
+        QVERIFY(wrong);
+
+        // With it, the package checks and restores, the secret included.
+        const PackageReader::Package package = PackageReader::unlock(index, "open sesame", &wrong);
+        QVERIFY2(package.ok(), qPrintable(package.error));
+        QVERIFY(package.manifest.value("encrypted").toBool());
+        QCOMPARE(PackageReader::verify(package), QString());
+        Restore::Options restoreOptions;
+        const QString home = freshHome(dir.path(), &restoreOptions);
+        restoreOptions.items = {"personal:Docs", "secrets.ssh"};
+        const Restore::Result result = Restore::restore(package, restoreOptions);
+        QVERIFY2(result.status == Restore::Result::Done, qPrintable(result.error));
+        QCOMPARE(readFile(home + "/.ssh/id_ed25519"), readFile(old + "/.ssh/id_ed25519"));
+        QCOMPARE(readFile(home + "/Docs/big video.mp4"), readFile(old + "/Docs/big video.mp4"));
+
+        // A changed byte in a part is caught when it's read.
+        const QString part = dir.filePath("package/test-2026-12-12.omamove.001");
+        QByteArray bytes = readFile(part);
+        bytes[bytes.size() - 100] = char(bytes[bytes.size() - 100] ^ 1);
+        write(part, bytes);
+        QVERIFY(!PackageReader::verify(package).isEmpty());
+        QString error;
+        QVERIFY(!PackageReader::forEachMember(package, [](const QJsonObject &) { return true; },
+                                              [](const QJsonObject &, const PackageReader::Read &read) {
+                                                  QByteArray buffer(1 << 16, Qt::Uninitialized);
+                                                  for (qint64 n; (n = read(buffer.data(), buffer.size())) > 0;) {}
+                                                  return true;
+                                              }, &error));
+    }
+
     void usedSignsSpotAHomeInUse() {
         QTemporaryDir dir;
         QDir().mkpath(dir.filePath("Work/tries"));
@@ -1585,6 +1707,89 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return);  // Done
         QVERIFY(!restore.active());
         QVERIFY(!restore.canResume());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+        qputenv("PATH", path);
+    }
+
+    void restoreWindowAsksForThePassword() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items, "open sesame");
+        QVERIFY(!index.isEmpty());
+        const QString home = dir.filePath("home/anna");
+        QDir().mkpath(home);
+        fakeCommands(dir.path(), home);
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(nullptr, home, dir.filePath("omarchy"));
+        auto restore = std::make_unique<RestoreFlow>(nullptr, home, dir.filePath("omarchy"), dir.filePath("skel"));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("packModel", backend.model());
+        engine.rootContext()->setContextProperty("restore", restore.get());
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // Opening asks for the password first; a wrong one says so and lets you try again.
+        restore->openPath(index);
+        QVERIFY(restore->needsPassword());
+        QTRY_VERIFY(item(window->contentItem(), "passwordPanel")->isVisible());
+        QTRY_VERIFY(item(window->contentItem(), "restorePassword")->hasActiveFocus());
+        for (const char c : QByteArray("open sesam"))
+            QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!restore->passwordError().isEmpty(), 30000);
+        QVERIFY(restore->needsPassword());
+        QTest::keyClick(window, Qt::Key_E);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!restore->needsPassword(), 30000);
+
+        // Then the check runs, and the Secrets step has the secret to tick.
+        const auto finished = [&] { return restore->outcomes().value(restore->step()).toMap().value("finished").toBool(); };
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QVERIFY2(restore->outcomes().value(0).toMap().value("ok").toBool(),
+                 qPrintable(restore->outcomes().value(0).toMap().value("error").toString()));
+        QVERIFY(restore->packageFacts().value("encrypted").toBool());
+
+        // Closed after the check, it asks again when carrying on: the password is never saved.
+        restore->next();
+        QCOMPARE(restore->step(), int(RestoreSteps::Snapshot));
+        QVERIFY(!readFile(home + "/.local/state/omamove/restore/session.json").contains("AGE-SECRET-KEY"));
+        RestoreFlow again(nullptr, home, dir.filePath("omarchy"), dir.filePath("skel"));
+        QVERIFY(again.canResume());
+        again.resume();
+        QVERIFY(again.needsPassword());
+        again.unlock("open sesame");
+        QTRY_VERIFY_WITH_TIMEOUT(!again.needsPassword(), 30000);
+        QCOMPARE(again.step(), int(RestoreSteps::Snapshot));
+        const auto againFinished = [&] { return again.outcomes().value(again.step()).toMap().value("finished").toBool(); };
+        while (again.step() != RestoreSteps::Secrets) {
+            if (!againFinished()) {
+                again.run();
+                QTRY_VERIFY_WITH_TIMEOUT(againFinished(), 30000);
+            }
+            again.next();
+        }
+        QCOMPARE(again.checklist().value(0).toMap().value("id").toString(), QString("secrets.ssh"));
+        again.run();
+        QTRY_VERIFY_WITH_TIMEOUT(againFinished(), 30000);
+        QCOMPARE(readFile(home + "/.ssh/id_ed25519"), QByteArray("secret\n"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

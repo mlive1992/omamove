@@ -25,6 +25,10 @@ class RestoreFlow : public QObject {
     Q_PROPERTY(QVariantList checklist READ checklist NOTIFY changed)
     Q_PROPERTY(QVariantMap preview READ preview NOTIFY changed)
     Q_PROPERTY(QVariantMap undone READ undone NOTIFY changed)
+    // An encrypted package waiting for its password (sketch screen 4b).
+    Q_PROPERTY(bool needsPassword READ needsPassword NOTIFY changed)
+    Q_PROPERTY(bool unlocking READ unlocking NOTIFY changed)
+    Q_PROPERTY(QString passwordError READ passwordError NOTIFY changed)
     Q_PROPERTY(qint64 done READ done NOTIFY progressChanged)
     Q_PROPERTY(qint64 total READ total NOTIFY progressChanged)
 
@@ -39,7 +43,10 @@ public:
     QString openError() const { return m_openError; }
     int step() const { return m_steps.step(); }
     bool running() const { return m_steps.running(); }
-    QString packageName() const { return m_steps.package().name; }
+    QString packageName() const;
+    bool needsPassword() const { return !m_lockedIndex.isEmpty(); }
+    bool unlocking() const { return m_unlocking; }
+    QString passwordError() const { return m_passwordError; }
     QVariantMap packageFacts() const;
     QVariantList outcomes() const;
     QVariantList checklist() const;
@@ -51,6 +58,7 @@ public:
     Q_INVOKABLE void open();                       // asks for a package with the file picker
     Q_INVOKABLE void openPath(const QString &path);
     Q_INVOKABLE void resume();
+    Q_INVOKABLE void unlock(const QString &password);
     Q_INVOKABLE void run();
     Q_INVOKABLE void next();
     Q_INVOKABLE void skipSnapshot();
@@ -65,7 +73,7 @@ signals:
     void progressChanged();
 
 private:
-    QStringList stepIds(int step) const;
+    void begin(const QString &path, const QByteArray &identity);
     void runIfNothingToChoose();
 
     QPointer<FilePicker> m_picker;
@@ -74,5 +82,8 @@ private:
     bool m_active = false;
     QString m_openError;
     QVariantMap m_undone;
+    QString m_lockedIndex;  // waiting for its password
+    bool m_resuming = false, m_unlocking = false;
+    QString m_passwordError;
     qint64 m_done = 0, m_total = 0;
 };

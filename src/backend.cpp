@@ -121,7 +121,8 @@ QString Backend::packBlocker() const
         return tr("Choose where to save the package.");
     if (!PackageWriter::hasRoomFor(m_destination, m_model.selectedSize()))
         return tr("There isn't enough free space there.");
-    if (m_model.encrypted()) {
+    // An unfinished package carries on as it started, encrypted or not, with its own key.
+    if (m_model.encrypted() && !unfinishedHere()) {
         if (m_password.isEmpty())
             return tr("Type a password for the package.");
         if (m_password != m_passwordAgain)
@@ -130,7 +131,6 @@ QString Backend::packBlocker() const
             return tr("Tick “I've saved this password” to go on.");
         if (QStandardPaths::findExecutable(QStringLiteral("age")).isEmpty())
             return tr("Encrypted packages need age. Install it with omarchy-pkg-add age.");
-        return tr("Encrypted packages aren't ready in this version yet.");
     }
     return {};
 }
@@ -218,6 +218,8 @@ void Backend::pack()
     options.folder = QDir(m_destination).filePath(packageName());
     options.name = packageName();
     options.partSize = partSize;
+    if (m_model.encrypted() && !unfinishedHere())
+        options.password = m_password;
     options.report = m_model.report();
     options.header = {{"appVersion", QCoreApplication::applicationVersion()},
                       {"omarchyVersion", m_omarchyVersion},

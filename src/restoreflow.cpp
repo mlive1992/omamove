@@ -1,5 +1,6 @@
 #include "restoreflow.h"
 
+#include "age.h"
 #include "filepicker.h"
 
 #include <QCoreApplication>
@@ -112,8 +113,24 @@ void RestoreFlow::openPath(const QString &path)
 {
     if (m_steps.running())
         return;
+    if (Age::isEncrypted(path)) {
+        // Nothing inside can be read until the password unlocks the package's key.
+        m_lockedIndex = QFileInfo(path).absoluteFilePath();
+        m_resuming = false;
+        m_active = true;
+        m_openError.clear();
+        m_passwordError.clear();
+        emit changed();
+        return;
+    }
+    begin(path, {});
+}
+
+void RestoreFlow::begin(const QString &path, const QByteArray &identity)
+{
     QString error;
-    if (!m_steps.start(path, {}, &error)) {
+    if (!m_steps.start(path, {}, &error, identity)) {
+        m_active = false;
         m_openError = error;
         emit changed();
         return;
@@ -139,13 +156,61 @@ void RestoreFlow::openPath(const QString &path)
 
 void RestoreFlow::resume()
 {
-    if (m_active || !m_steps.resume())
+    if (m_active)
+        return;
+    const QString index = m_steps.sessionIndex();
+    if (Age::isEncrypted(index)) {
+        // The password is asked again: it's never written down (§5.2).
+        m_lockedIndex = index;
+        m_resuming = true;
+        m_active = true;
+        m_passwordError.clear();
+        emit changed();
+        return;
+    }
+    if (!m_steps.resume())
         return;
     m_active = true;
     m_openError.clear();
     m_undone.clear();
     emit changed();
     runIfNothingToChoose();
+}
+
+void RestoreFlow::unlock(const QString &password)
+{
+    if (m_lockedIndex.isEmpty() || m_unlocking)
+        return;
+    m_unlocking = true;
+    m_passwordError.clear();
+    emit changed();
+    // age's password check takes about a second, so it runs off the window's thread.
+    QThread *thread = QThread::create([this, key = m_lockedIndex + QStringLiteral(".key"), password] {
+        QEventLoopLocker locker;
+        QString error;
+        QByteArray identity = Age::unlock(key, password, &error);
+        QMetaObject::invokeMethod(this, [this, identity, error]() mutable {
+            m_unlocking = false;
+            if (identity.isEmpty()) {
+                m_passwordError = error;
+                emit changed();
+                return;
+            }
+            const QString index = m_lockedIndex;
+            m_lockedIndex.clear();
+            if (m_resuming) {
+                m_steps.resume(identity);
+                m_undone.clear();
+                emit changed();
+                runIfNothingToChoose();
+            } else {
+                begin(index, identity);
+            }
+            identity.fill(0);
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
 }
 
 void RestoreFlow::run()
@@ -218,8 +283,15 @@ void RestoreFlow::undo()
 void RestoreFlow::close()
 {
     // Leaving is only offered before anything was written, or once it's all undone.
-    if (m_steps.running())
+    if (m_steps.running() || m_unlocking)
         return;
+    if (!m_lockedIndex.isEmpty()) {
+        m_lockedIndex.clear();
+        m_active = false;
+        m_passwordError.clear();
+        emit changed();
+        return;
+    }
     if (m_steps.step() == RestoreSteps::Check)
         m_steps.undoAll();  // nothing to take back: this just ends the session
     m_active = false;
@@ -230,6 +302,11 @@ void RestoreFlow::close()
 void RestoreFlow::logOut()
 {
     QProcess::startDetached(QStringLiteral("omarchy-system"), {QStringLiteral("logout")});
+}
+
+QString RestoreFlow::packageName() const
+{
+    return m_lockedIndex.isEmpty() ? m_steps.package().name : QFileInfo(m_lockedIndex).completeBaseName();
 }
 
 QVariantMap RestoreFlow::packageFacts() const

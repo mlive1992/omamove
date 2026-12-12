@@ -26,6 +26,9 @@ struct Options {
     QString folder;   // where the package goes
     QString name;     // file name stem: <name>.omamove, <name>.omamove.001, …
     qint64 partSize = DefaultPartSize;
+    // Encrypts a new package with its own key, locked with this password
+    // (§7.1). An unfinished encrypted package carries on without it.
+    QString password;
     QJsonObject header;  // manifest fields the caller knows: versions, user, host, date
     QList<QPair<QString, QByteArray>> report;  // files stored under report/ in the index
     std::function<bool(qint64 done, qint64 total)> progress;  // returning false cancels
@@ -54,6 +57,6 @@ void discard(const QString &folder, const QString &name);
 bool hasRoomFor(const QString &folder, qint64 bytes);
 // Bytes per second for a short synced write in folder, or 0 if it can't write there.
 double measureWriteSpeed(const QString &folder);
-QString readme(const QString &name);
+QString readme(const QString &name, bool encrypted = false);
 
 }

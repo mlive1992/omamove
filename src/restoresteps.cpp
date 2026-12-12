@@ -85,6 +85,7 @@ RestoreSteps::~RestoreSteps()
 {
     for (QThread *thread : std::as_const(m_threads))
         thread->wait();
+    m_identity.fill(0);
 }
 
 void RestoreSteps::watchState()
@@ -100,13 +101,14 @@ QString RestoreSteps::journal(const QString &name) const
 
 bool RestoreSteps::openPackage(QString *error)
 {
-    m_package = PackageReader::open(m_index);
+    m_package = PackageReader::open(m_index, m_identity);
     *error = m_package.error;
     return m_package.ok();
 }
 
-bool RestoreSteps::start(const QString &index, const QStringList &items, QString *error)
+bool RestoreSteps::start(const QString &index, const QStringList &items, QString *error, const QByteArray &identity)
 {
+    m_identity = identity;
     m_index = QFileInfo(index).absoluteFilePath();
     m_items = items;
     m_step = Check;
@@ -119,8 +121,17 @@ bool RestoreSteps::start(const QString &index, const QStringList &items, QString
     return true;
 }
 
-bool RestoreSteps::resume()
+QString RestoreSteps::sessionIndex() const
 {
+    QFile file(m_config.state + QStringLiteral("/session.json"));
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QJsonDocument::fromJson(file.readAll()).object().value("index").toString();
+}
+
+bool RestoreSteps::resume(const QByteArray &identity)
+{
+    m_identity = identity;
     QFile file(m_config.state + QStringLiteral("/session.json"));
     if (!file.open(QIODevice::ReadOnly))
         return false;

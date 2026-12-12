@@ -43,9 +43,12 @@ public:
 
     // A new restore of the package's items. Ids in items also opt in to the
     // reinstall lists: reinstall.repo, .aur, .flatpak, .webapps, .plugins, .themes.
-    bool start(const QString &index, const QStringList &items, QString *error);
+    // identity is an encrypted package's unlocked key; it stays in memory only.
+    bool start(const QString &index, const QStringList &items, QString *error, const QByteArray &identity = {});
     // Picks up the restore that was under way, at its step. False when there is none.
-    bool resume();
+    bool resume(const QByteArray &identity = {});
+    // The package of the restore that was under way, without picking it up.
+    QString sessionIndex() const;
 
     Step step() const { return m_step; }
     bool running() const { return m_running; }
@@ -92,6 +95,7 @@ private:
 
     Config m_config;
     QString m_index;
+    QByteArray m_identity;
     QStringList m_items;
     PackageReader::Package m_package;
     Step m_step = Check;

@@ -26,24 +26,6 @@ Item {
         wrapMode: Text.Wrap
     }
 
-    component PasswordInput: TextField {
-        id: input
-        property bool reveal: false
-        Layout.fillWidth: true
-        echoMode: reveal ? TextInput.Normal : TextInput.Password
-        rightPadding: eye.width + 4
-        Material.roundedScale: theme.radius
-
-        ToolButton {
-            id: eye
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            focusPolicy: Qt.NoFocus
-            text: input.reveal ? "" : ""
-            onClicked: input.reveal = !input.reveal
-        }
-    }
-
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: win.gap
@@ -320,7 +302,7 @@ Item {
                         Small {
                             visible: backend.unfinishedHere
                             color: theme.colors.yellow
-                            text: qsTr("An unfinished package from today is here. Packing carries on where it stopped, with what was chosen then.")
+                            text: qsTr("An unfinished package from today is here. Packing carries on where it stopped, with what was chosen then and its password, if it had one.")
                         }
                         Small {
                             visible: page.pickerError !== ""

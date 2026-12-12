@@ -1,5 +1,6 @@
 #include "packagewriter.h"
 
+#include "age.h"
 #include "pathrewrite.h"
 
 #include <QCoreApplication>
@@ -42,6 +43,7 @@ struct Paths {
     QString progress() const { return base + QStringLiteral(".progress"); }
     QString files() const { return base + QStringLiteral(".files"); }
     QString records() const { return base + QStringLiteral(".records"); }
+    QString key() const { return base + QStringLiteral(".key"); }
 };
 
 Paths pathsFor(const QString &folder, const QString &name)
@@ -109,20 +111,37 @@ QByteArray sha256Of(const QString &path)
     return hash.result().toHex();
 }
 
-// Where a part's bytes go: to the drive, hashed on the way.
+// Where a part's bytes go: to the drive, hashed on the way, through age
+// first when the package is encrypted.
 struct Sink {
     QFile file;
     QCryptographicHash hash{QCryptographicHash::Sha256};
+    std::unique_ptr<Age::Encrypter> age;
+
+    bool open(const QString &path, const QString &recipient, QIODevice::OpenMode mode)
+    {
+        file.setFileName(path);
+        if (!file.open(mode))
+            return false;
+        if (!recipient.isEmpty())
+            age = std::make_unique<Age::Encrypter>(recipient, [this](const QByteArray &bytes) { return store(bytes); });
+        return true;
+    }
+    bool store(QByteArrayView bytes)
+    {
+        hash.addData(bytes);
+        return file.write(bytes.constData(), bytes.size()) == bytes.size();
+    }
+    // After the archive is closed: age's last bytes, then the drive.
+    bool finish() { return (!age || age->finish()) && syncAndForget(file); }
 };
 
 la_ssize_t sinkWrite(struct archive *, void *context, const void *data, size_t size)
 {
     auto *sink = static_cast<Sink *>(context);
     const char *bytes = static_cast<const char *>(data);
-    if (sink->file.write(bytes, qint64(size)) != qint64(size))
-        return -1;
-    sink->hash.addData(QByteArrayView(bytes, qsizetype(size)));
-    return la_ssize_t(size);
+    const bool written = sink->age ? sink->age->write(bytes, qint64(size)) : sink->store(QByteArrayView(bytes, qsizetype(size)));
+    return written ? la_ssize_t(size) : -1;
 }
 
 // Where a part is read back from, hashed on the way.
@@ -213,13 +232,15 @@ struct State {
     qint64 recordsSize = 0;
     qint64 done = 0;
     QStringList skipped, changed;
+    QString recipient;  // the package's public key when it's encrypted; the private key is never here
 };
 
 QJsonObject toJson(const State &s)
 {
     return {{"formatVersion", FormatVersion}, {"items", s.items}, {"next", s.next}, {"offset", s.offset},
             {"big", s.big}, {"parts", s.parts}, {"recordsSize", s.recordsSize}, {"done", s.done},
-            {"skipped", QJsonArray::fromStringList(s.skipped)}, {"changed", QJsonArray::fromStringList(s.changed)}};
+            {"skipped", QJsonArray::fromStringList(s.skipped)}, {"changed", QJsonArray::fromStringList(s.changed)},
+            {"recipient", s.recipient}};
 }
 
 QStringList toStrings(const QJsonValue &value)
@@ -242,6 +263,7 @@ State stateFrom(const QJsonObject &o)
     s.done = o.value("done").toInteger();
     s.skipped = toStrings(o.value("skipped"));
     s.changed = toStrings(o.value("changed"));
+    s.recipient = o.value("recipient").toString();
     return s;
 }
 
@@ -267,8 +289,14 @@ QList<Planned> loadPlan(const QString &path)
 
 // Reads a finished part back from the drive: its bytes must hash as written,
 // and every member must hash as recorded.
-bool verifyPart(const QString &path, const QByteArray &rawSha256, const QHash<QString, QByteArray> &members)
+bool verifyPart(const QString &path, const QByteArray &rawSha256, const QHash<QString, QByteArray> &members,
+                bool encrypted)
 {
+    // An encrypted part can't be opened without the private key, which a
+    // resumed pack doesn't have. Its bytes as read back must match what age
+    // wrote, and age's checks catch any change when it's restored.
+    if (encrypted)
+        return sha256Of(path) == rawSha256;
     Source source;
     source.file.setFileName(path);
     if (!source.file.open(QIODevice::ReadOnly))
@@ -332,7 +360,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
             QFile::remove(paths.part(n));
         QFile::resize(paths.records(), state.recordsSize);
     } else {
-        if (QFileInfo::exists(paths.base) || QFileInfo::exists(paths.part(1))) {
+        if (QFileInfo::exists(paths.base) || QFileInfo::exists(paths.part(1)) || QFileInfo::exists(paths.key())) {
             result.error = tr("A package named %1 is already in this folder.").arg(options.name);
             return result;
         }
@@ -341,6 +369,15 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         if (!QDir().mkpath(options.folder) || !list.open(QIODevice::WriteOnly)) {
             result.error = tr("Could not write to %1.").arg(options.folder);
             return result;
+        }
+        if (!options.password.isEmpty()) {
+            // The package's own key, locked with the password; only the public half stays in memory.
+            Age::Key key = Age::generate(&result.error);
+            const bool locked = !key.recipient.isEmpty() && Age::lock(key.identity, options.password, paths.key(), &result.error);
+            key.identity.fill(0);
+            if (!locked)
+                return result;
+            state.recipient = key.recipient;
         }
         for (int i = 0; i < items.size(); ++i) {
             state.items.append(itemJson(items[i]));
@@ -366,9 +403,8 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     while (state.next < plan.size()) {
         const qint64 number = state.parts.size() + 1;
         Sink sink;
-        sink.file.setFileName(paths.part(number));
         ArchivePtr a(nullptr, archive_write_free);
-        if (!sink.file.open(QIODevice::WriteOnly | QIODevice::NewOnly) || !(a = openWriter(&sink))) {
+        if (!sink.open(paths.part(number), state.recipient, QIODevice::WriteOnly | QIODevice::NewOnly) || !(a = openWriter(&sink))) {
             result.error = tr("Could not write to %1.").arg(options.folder);
             return result;
         }
@@ -537,12 +573,12 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
             state = next;
             continue;
         }
-        if (archive_write_close(a.get()) != ARCHIVE_OK || !syncAndForget(sink.file))
+        if (archive_write_close(a.get()) != ARCHIVE_OK || !sink.finish())
             return fail(writeError);
         a.reset();
         sink.file.close();
         const QByteArray rawSha256 = sink.hash.result().toHex();
-        if (!verifyPart(paths.part(number), rawSha256, members))
+        if (!verifyPart(paths.part(number), rawSha256, members, !state.recipient.isEmpty()))
             return fail(tr("Part %1 did not read back correctly. The drive may be failing.").arg(number));
 
         QFile recordFile(paths.records());
@@ -576,7 +612,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     QJsonObject manifest;
     for (auto it = options.header.begin(); it != options.header.end(); ++it)
         manifest.insert(it.key(), it.value());
-    manifest.insert("encrypted", false);
+    manifest.insert("encrypted", !state.recipient.isEmpty());
     manifest.insert("parts", state.parts);
     manifest.insert("items", state.items);
     manifest.insert("members", members);
@@ -586,10 +622,9 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     const QString indexTemp = paths.base + QStringLiteral(".tmp");
     {
         Sink sink;
-        sink.file.setFileName(indexTemp);
         QFile::remove(indexTemp);
         ArchivePtr a(nullptr, archive_write_free);
-        bool written = sink.file.open(QIODevice::WriteOnly) && (a = openWriter(&sink));
+        bool written = sink.open(indexTemp, state.recipient, QIODevice::WriteOnly) && (a = openWriter(&sink));
         // The format version goes first, so a reader knows the layout before anything else.
         const QByteArray body = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
         const QByteArray json = "{\"formatVersion\":" + QByteArray::number(FormatVersion) + (manifest.isEmpty() ? "" : ",") + body.mid(1);
@@ -602,12 +637,12 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         for (const auto &file : files)
             written = written && writeHeader(a.get(), file.first, st, file.second.size())
                 && writeData(a.get(), file.second.constData(), file.second.size());
-        written = written && archive_write_close(a.get()) == ARCHIVE_OK && syncAndForget(sink.file);
+        written = written && archive_write_close(a.get()) == ARCHIVE_OK && sink.finish();
         a.reset();
         sink.file.close();
         QSaveFile readmeFile(QDir(options.folder).filePath("README.txt"));
         readmeFile.setDirectWriteFallback(false);
-        written = written && readmeFile.open(QIODevice::WriteOnly) && readmeFile.write(readme(options.name).toUtf8()) >= 0
+        written = written && readmeFile.open(QIODevice::WriteOnly) && readmeFile.write(readme(options.name, !state.recipient.isEmpty()).toUtf8()) >= 0
             && readmeFile.commit();
         if (!written || !QFile::rename(indexTemp, paths.base)) {
             QFile::remove(indexTemp);
@@ -639,7 +674,7 @@ void discard(const QString &folder, const QString &name)
     const Paths paths = pathsFor(folder, name);
     for (qint64 n = 1; QFileInfo::exists(paths.part(n)); ++n)
         QFile::remove(paths.part(n));
-    for (const QString &path : {paths.progress(), paths.files(), paths.records(), paths.base + QStringLiteral(".tmp")})
+    for (const QString &path : {paths.progress(), paths.files(), paths.records(), paths.key(), paths.base + QStringLiteral(".tmp")})
         QFile::remove(path);
 }
 
@@ -669,26 +704,47 @@ double measureWriteSpeed(const QString &folder)
     return written ? 64.0 * block.size() * 1e9 / double(elapsed) : 0;
 }
 
-QString readme(const QString &name)
+QString readme(const QString &name, bool encrypted)
 {
+    if (!encrypted)
+        return QStringLiteral(
+                   "This is an Omamove package: your files and settings from an Omarchy computer.\n"
+                   "\n"
+                   "To restore it, install Omamove on the new computer and open %1.omamove.\n"
+                   "\n"
+                   "To get the files back by hand, without Omamove, run these commands in this\n"
+                   "folder. They need zstd and tar, which every Omarchy install has.\n"
+                   "\n"
+                   "    mkdir restored && cd restored\n"
+                   "    for p in ../%1.omamove.[0-9][0-9][0-9]; do zstd -dc -- \"$p\" | tar -x; done\n"
+                   "    find files -name '*.omamove-piece-0001' -print0 | while IFS= read -r -d '' first; do\n"
+                   "      f=${first%.omamove-piece-0001}; cat -- \"$f\".omamove-piece-* > \"$f\" && touch -r \"$first\" -- \"$f\" && rm -- \"$f\".omamove-piece-*\n"
+                   "    done\n"
+                   "\n"
+                   "Your files are then in restored/files, laid out as they were in your home folder.\n"
+                   "The list of everything in the package, with checksums, is in %1.omamove:\n"
+                   "\n"
+                   "    zstd -dc %1.omamove | tar -xO manifest.json\n")
+            .arg(name);
     return QStringLiteral(
-               "This is an Omamove package: your files and settings from an Omarchy computer.\n"
+               "This is an encrypted Omamove package: your files and settings from an Omarchy\n"
+               "computer. Nothing in it can be read without its password.\n"
                "\n"
                "To restore it, install Omamove on the new computer and open %1.omamove.\n"
                "\n"
                "To get the files back by hand, without Omamove, run these commands in this\n"
-               "folder. They need zstd and tar, which every Omarchy install has.\n"
+               "folder. They need age (omarchy-pkg-add age), zstd and tar. The first asks for\n"
+               "the password and keeps the unlocked key in memory only.\n"
                "\n"
+               "    age -d -o /dev/shm/omamove.key %1.omamove.key\n"
                "    mkdir restored && cd restored\n"
-               "    for p in ../%1.omamove.[0-9][0-9][0-9]; do zstd -dc -- \"$p\" | tar -x; done\n"
+               "    for p in ../%1.omamove.[0-9][0-9][0-9]; do age -d -i /dev/shm/omamove.key -- \"$p\" | zstd -dc | tar -x; done\n"
                "    find files -name '*.omamove-piece-0001' -print0 | while IFS= read -r -d '' first; do\n"
                "      f=${first%.omamove-piece-0001}; cat -- \"$f\".omamove-piece-* > \"$f\" && touch -r \"$first\" -- \"$f\" && rm -- \"$f\".omamove-piece-*\n"
                "    done\n"
+               "    rm /dev/shm/omamove.key\n"
                "\n"
-               "Your files are then in restored/files, laid out as they were in your home folder.\n"
-               "The list of everything in the package, with checksums, is in %1.omamove:\n"
-               "\n"
-               "    zstd -dc %1.omamove | tar -xO manifest.json\n")
+               "Your files are then in restored/files, laid out as they were in your home folder.\n")
         .arg(name);
 }
 

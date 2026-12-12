@@ -36,6 +36,11 @@ Item {
 
     // What Enter does: the button drawn first in the row below.
     function primary() {
+        if (restore.needsPassword) {
+            if (password.text !== "")
+                restore.unlock(password.text)
+            return
+        }
         if (restore.running || restore.undone.running)
             return
         if (step === 7) {
@@ -226,6 +231,12 @@ Item {
             implicitWidth: 1
             color: win.rule
         }
+
+        // The step, or before it the password of an encrypted package (sketch screen 4b).
+        StackLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            currentIndex: restore.needsPassword ? 1 : 0
 
         ScrollView {
             id: scroll
@@ -571,6 +582,81 @@ Item {
                 }
                 Item { implicitHeight: win.gap }
             }
+        }
+
+        ColumnLayout {
+            objectName: "passwordPanel"
+            spacing: win.gap * 0.7
+
+            ColumnLayout {
+                Layout.leftMargin: win.gap * 2
+                Layout.topMargin: win.gap * 1.5
+                Layout.maximumWidth: win.textSize * 44
+                spacing: win.gap * 0.7
+
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("This package is encrypted")
+                    font.pixelSize: win.titleSize
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Type the password it was packed with. Nothing in it can be read until then.")
+                    color: win.dim
+                    wrapMode: Text.Wrap
+                }
+                PasswordInput {
+                    id: password
+                    objectName: "restorePassword"
+                    placeholderText: qsTr("Password")
+                    enabled: !restore.unlocking
+                    focus: restore.needsPassword
+                    onVisibleChanged: if (visible) { text = ""; forceActiveFocus() }
+                }
+                Label {
+                    objectName: "passwordError"
+                    Layout.fillWidth: true
+                    visible: restore.passwordError !== ""
+                    text: restore.passwordError
+                    color: theme.colors.red
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("The password is kept in memory only while the app runs. If the restore carries on after a restart, it asks again.")
+                    color: win.dim
+                    wrapMode: Text.Wrap
+                }
+                RowLayout {
+                    spacing: win.gap * 0.5
+                    Button {
+                        id: openButton
+                        highlighted: true
+                        enabled: password.text !== "" && !restore.unlocking
+                        text: restore.unlocking ? qsTr("Opening…") : qsTr("Open")
+                        Material.roundedScale: theme.radius
+                        onClicked: page.primary()
+                        contentItem: Label {
+                            text: openButton.text
+                            font: openButton.font
+                            color: openButton.enabled ? theme.accentForeground : win.dim
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                    Button {
+                        flat: true
+                        enabled: !restore.unlocking
+                        text: qsTr("Close this package")
+                        Material.roundedScale: theme.radius
+                        onClicked: restore.close()
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true }
+        }
         }
     }
 

@@ -83,7 +83,7 @@ ApplicationWindow {
         sequence: "Escape"
         enabled: !help.opened && !quitQuestion.opened
         // A restore can be left only before anything is written.
-        onActivated: restore.active ? (restore.step === 0 && !restore.running && restore.close())
+        onActivated: restore.active ? ((restore.needsPassword || (restore.step === 0 && !restore.running)) && restore.close())
                                     : backend.backToStart()
     }
     Shortcut {

@@ -17,11 +17,17 @@ struct Package {
     QJsonObject manifest;
     QList<QPair<QString, QByteArray>> report;  // report/ files: reinstall lists, notes
     QString error;   // why it can't be used; empty when it can
+    bool encrypted = false;
+    QByteArray identity;  // an encrypted package's unlocked key, in memory only
     bool ok() const { return error.isEmpty(); }
+    bool locked() const { return encrypted && identity.isEmpty(); }
 };
 
 // Reads the index at path and checks every part it lists is beside it, whole.
-Package open(const QString &path);
+// An encrypted package needs its unlocked key; without one it comes back locked.
+Package open(const QString &path, const QByteArray &identity = {});
+// Opens an encrypted package with its password, which unlocks <path>.key.
+Package unlock(const QString &path, const QString &password, bool *wrongPassword = nullptr);
 
 // Reads every part back and compares it with the checksum the index holds, or
 // returns why not. progress returning false stops it, with an empty error.

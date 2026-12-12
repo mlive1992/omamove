@@ -1,5 +1,7 @@
 #include "packagereader.h"
 
+#include "age.h"
+
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -21,34 +23,69 @@ namespace {
 const auto tr = [](const char *text) { return QCoreApplication::translate("PackageReader", text); };
 using ArchivePtr = std::unique_ptr<struct archive, int (*)(struct archive *)>;
 
-ArchivePtr openArchive(const QString &path)
+// A part or the index, open for reading: straight from the file, or through
+// age with the package's key.
+struct Opened {
+    std::unique_ptr<Age::Decrypter> age;
+    QByteArray buffer;
+    ArchivePtr a{nullptr, archive_read_free};
+    struct archive *get() const { return a.get(); }
+    explicit operator bool() const { return bool(a); }
+};
+
+la_ssize_t decryptedRead(struct archive *, void *context, const void **data)
 {
-    ArchivePtr a(archive_read_new(), archive_read_free);
-    archive_read_support_filter_zstd(a.get());
-    archive_read_support_format_tar(a.get());
-    if (archive_read_open_filename(a.get(), QFile::encodeName(path).constData(), 1 << 20) != ARCHIVE_OK)
-        a.reset();
-    return a;
+    auto *opened = static_cast<Opened *>(context);
+    const qint64 n = opened->age->read(opened->buffer.data(), opened->buffer.size());
+    *data = opened->buffer.constData();
+    return n;
+}
+
+std::unique_ptr<Opened> openArchive(const QString &path, const QByteArray &identity)
+{
+    auto opened = std::make_unique<Opened>();
+    opened->a.reset(archive_read_new());
+    archive_read_support_filter_zstd(opened->get());
+    archive_read_support_format_tar(opened->get());
+    bool ok;
+    if (identity.isEmpty()) {
+        ok = archive_read_open_filename(opened->get(), QFile::encodeName(path).constData(), 1 << 20) == ARCHIVE_OK;
+    } else {
+        opened->age = std::make_unique<Age::Decrypter>(path, identity);
+        opened->buffer.resize(1 << 20);
+        ok = archive_read_open2(opened->get(), opened.get(), nullptr, decryptedRead, nullptr, nullptr) == ARCHIVE_OK;
+    }
+    if (!ok)
+        opened->a.reset();
+    return opened;
 }
 
 }
 
 namespace PackageReader {
 
-Package open(const QString &path)
+Package open(const QString &path, const QByteArray &identity)
 {
     Package package;
     const QFileInfo info(path);
     package.folder = info.absolutePath();
     package.name = info.fileName().endsWith(QLatin1String(".omamove")) ? info.fileName().chopped(8) : info.fileName();
+    package.encrypted = Age::isEncrypted(path);
+    if (package.encrypted && identity.isEmpty()) {
+        package.error = tr("This package is encrypted. Its password opens it.");
+        return package;
+    }
+    if (package.encrypted)
+        package.identity = identity;
 
-    ArchivePtr a = openArchive(path);
+    const auto opened = openArchive(path, package.identity);
+    struct archive *a = opened->get();
     struct archive_entry *entry = nullptr;
     QByteArray manifest;
-    while (a && archive_read_next_header(a.get(), &entry) == ARCHIVE_OK) {
+    while (a && archive_read_next_header(a, &entry) == ARCHIVE_OK) {
         const QString name = QString::fromUtf8(archive_entry_pathname_utf8(entry));
         QByteArray data(archive_entry_size(entry), Qt::Uninitialized);
-        if (archive_read_data(a.get(), data.data(), data.size()) != data.size())
+        if (archive_read_data(a, data.data(), data.size()) != data.size())
             break;
         if (name == QLatin1String("manifest.json"))
             manifest = data;
@@ -64,8 +101,8 @@ Package open(const QString &path)
         package.error = tr("This package was made by a newer Omamove. Update Omamove to open it.");
         return package;
     }
-    if (package.manifest.value("encrypted").toBool()) {
-        package.error = tr("This package is encrypted, and this version can't open encrypted packages yet.");
+    if (package.manifest.value("encrypted").toBool() != package.encrypted) {
+        package.error = tr("This isn't an Omamove package, or it is damaged.");
         return package;
     }
     const QJsonArray parts = package.manifest.value("parts").toArray();
@@ -82,6 +119,21 @@ Package open(const QString &path)
             return package;
         }
     }
+    return package;
+}
+
+Package unlock(const QString &path, const QString &password, bool *wrongPassword)
+{
+    QString error;
+    const QString key = path + QStringLiteral(".key");
+    QByteArray identity = Age::unlock(key, password, &error, wrongPassword);
+    if (identity.isEmpty()) {
+        Package package = open(path);
+        package.error = error;
+        return package;
+    }
+    Package package = open(path, identity);
+    identity.fill(0);
     return package;
 }
 
@@ -137,19 +189,21 @@ bool forEachMember(const Package &package, const std::function<bool(const QJsonO
     for (int number = 1; number <= list.size(); ++number) {
         if (!parts.contains(number))
             continue;
-        ArchivePtr a = openArchive(QDir(package.folder).filePath(list[number - 1].toObject().value("file").toString()));
+        const auto opened = openArchive(QDir(package.folder).filePath(list[number - 1].toObject().value("file").toString()),
+                                        package.identity);
+        struct archive *a = opened->get();
         if (!a) {
             *error = tr("Part %1 is incomplete or damaged.").arg(number);
             return false;
         }
         struct archive_entry *entry = nullptr;
         int status;
-        while ((status = archive_read_next_header(a.get(), &entry)) == ARCHIVE_OK) {
+        while ((status = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
             const auto it = members.constFind(QString::fromUtf8(archive_entry_pathname_utf8(entry)));
             if (it == members.constEnd() || it->value("part").toInt() != number)
                 continue;
-            const Read read = [&a](char *buffer, qint64 size) -> qint64 {
-                const la_ssize_t n = archive_read_data(a.get(), buffer, size_t(size));
+            const Read read = [a](char *buffer, qint64 size) -> qint64 {
+                const la_ssize_t n = archive_read_data(a, buffer, size_t(size));
                 return n < 0 ? -1 : n;
             };
             if (!visit(*it, read))
