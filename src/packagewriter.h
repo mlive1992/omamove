@@ -29,6 +29,8 @@ struct Options {
     QJsonObject header;  // manifest fields the caller knows: versions, user, host, date
     QList<QPair<QString, QByteArray>> report;  // files stored under report/ in the index
     std::function<bool(qint64 done, qint64 total)> progress;  // returning false cancels
+    std::function<void(const QJsonObject &item)> working;  // starting on an item's files: id, label, app, …
+    std::function<void(int part)> verified;  // part n was written and read back
 };
 
 struct Result {

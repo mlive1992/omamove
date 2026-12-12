@@ -1,5 +1,6 @@
 #include "scanner.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -224,7 +225,7 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
     Item loose;
     loose.id = QStringLiteral("personal:home");
     loose.group = QStringLiteral("personal");
-    loose.label = QStringLiteral("Files in your home folder");
+    loose.label = QT_TR_NOOP("Files in your home folder");  // English here; translated where it is shown
     loose.travel = QStringLiteral("copy");
     loose.changed = true;
     const QDir homeDir(home);

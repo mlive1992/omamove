@@ -24,6 +24,7 @@
 #include "backend.h"
 #include "diagnosticlog.h"
 #include "packagewriter.h"
+#include "packmodel.h"
 #include "pathsafety.h"
 #include "scanner.h"
 #include "systemfacts.h"
@@ -234,7 +235,8 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
                     ++i;
                 const QString word = code.mid(start, i - start);
                 skipSpace();
-                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                // QT_TR_NOOP marks text kept in English and translated where it is shown.
+                if ((word != "qsTr" && word != "tr" && word != "QT_TR_NOOP") || i >= code.size() || code[i] != '(')
                     continue;
                 ++i;
                 skipSpace();
@@ -281,10 +283,153 @@ class OmamoveTests : public QObject {
 private slots:
     void initTestCase() { QQuickStyle::setStyle("Material"); }
 
-    void primaryActionCounts() {
-        Backend backend;
-        backend.primaryAction();
-        QCOMPARE(backend.count(), 1);
+    void packModelGroupsTicksAndLocks() {
+        QTemporaryDir dir;
+        const QString home = dir.path();
+        put(home, ".config/omarchy/themes/mine/colors.toml", "accent = \"#ffffff\"");
+        const auto make = [](const QString &id, const QString &group, const QString &app, const QString &label) {
+            Scanner::Item item;
+            item.id = id;
+            item.group = group;
+            item.app = app;
+            item.label = label;
+            item.travel = QStringLiteral("copy");
+            item.size = 10;
+            item.files = 1;
+            item.paths = {id};
+            return item;
+        };
+        QList<Scanner::Item> items{make("personal:Docs", "personal", "", "Docs"),
+                                   make("omarchy.input", "omarchy", "Hyprland", "Input"),
+                                   make("omarchy.monitors", "omarchy", "Hyprland", "Monitors"),
+                                   make("omarchy.bar", "omarchy", "Waybar", "Bar"),
+                                   make("secret.ssh", "secrets", "SSH", "Keys"),
+                                   make("other:thing", "other", "", "thing")};
+        items[1].changed = items[2].changed = true;
+        items[2].hardware = true;
+        items[4].travel = QStringLiteral("secret");
+        SystemFacts::Lists lists;
+        lists.repo = {"git", "vim"};
+        lists.themes = {{"mine", "hand-made", "", ""}, {"tokyo", "git", "https://example.com/tokyo", ""}};
+
+        PackModel model;
+        model.setContents(items, Scanner::loadCatalogue(), lists, "notes", home);
+        const auto rowOf = [&](const QString &label) {
+            for (int row = 0; row < model.rowCount(); ++row)
+                if (model.data(model.index(row), PackModel::LabelRole).toString() == label)
+                    return row;
+            return -1;
+        };
+        const auto get = [&](const QString &label, int role) { return model.data(model.index(rowOf(label)), role); };
+
+        // Groups in the catalogue's order, only the first open; an app with two
+        // items gets a row of its own, a lone item is named after its app.
+        QCOMPARE(model.data(model.index(0), PackModel::LabelRole).toString(), QString("Personal files"));
+        QVERIFY(get("Personal files", PackModel::ExpandedRole).toBool());
+        QVERIFY(!get("Omarchy & Hyprland", PackModel::ExpandedRole).toBool());
+        QVERIFY(!get("Input", PackModel::ShownRole).toBool());
+        QCOMPARE(get("Hyprland", PackModel::KindRole).toString(), QString("app"));
+        QCOMPARE(get("Input", PackModel::DepthRole).toInt(), 2);
+        QCOMPARE(get("Waybar", PackModel::DepthRole).toInt(), 1);
+        QCOMPARE(get("Waybar", PackModel::DetailRole).toString(), QString("Bar"));
+        QCOMPARE(get("Packages", PackModel::DetailRole).toString(), QString("2 to reinstall"));
+        QCOMPARE(get("mine", PackModel::DetailRole).toString(), QString("Theme made by hand"));
+
+        // Hardware-specific, Other and secrets start unticked; a closed group
+        // counts its items' tags.
+        QCOMPARE(get("Hyprland", PackModel::CheckRole).toInt(), 1);
+        QCOMPARE(get("Other", PackModel::CheckRole).toInt(), 0);
+        QVERIFY(get("SSH", PackModel::LockedRole).toBool());
+        const QVariantList tags = get("Omarchy & Hyprland", PackModel::TagsRole).toList();
+        QVERIFY(tags.contains(QVariantMap{{"kind", "changed"}, {"count", 2}}));
+        QVERIFY(tags.contains(QVariantMap{{"kind", "hardware"}, {"count", 1}}));
+
+        // Ticking a locked secret turns encryption on; turning it off unticks it.
+        model.toggle(rowOf("SSH"));
+        QVERIFY(model.encrypted());
+        QCOMPARE(get("SSH", PackModel::CheckRole).toInt(), 2);
+        model.setEncrypted(false);
+        QCOMPARE(get("SSH", PackModel::CheckRole).toInt(), 0);
+
+        // A partly ticked group ticks everything, then nothing.
+        const int group = rowOf("Omarchy & Hyprland");
+        model.toggle(group);
+        QCOMPARE(get("Monitors", PackModel::CheckRole).toInt(), 2);
+        model.toggle(group);
+        QCOMPARE(get("Input", PackModel::CheckRole).toInt(), 0);
+        model.toggle(group);
+
+        // "Changed from defaults" hides Omarchy's unchanged files, and so leaves them out.
+        model.setChangedOnly(true);
+        QVERIFY(!get("Waybar", PackModel::ShownRole).toBool());
+        QStringList ids;
+        for (const Scanner::Item &item : model.selectedItems())
+            ids << item.id;
+        QCOMPARE(ids, QStringList({"personal:Docs", "omarchy.input", "omarchy.monitors", "handmade.themes.mine"}));
+        model.setChangedOnly(false);
+
+        // Keyboard moves skip what a closed group hides.
+        QCOMPARE(model.nextShown(rowOf("Docs"), 1), group);
+        QCOMPARE(model.nextShown(group, -1), rowOf("Docs"));
+
+        // The lists travel in the report, not as files.
+        QMap<QString, QByteArray> report;
+        for (const auto &[name, data] : model.report())
+            report[name] = data;
+        QCOMPARE(report.value("packages.txt"), QByteArray("git\nvim\n"));
+        QVERIFY(report.value("themes.json").contains("tokyo"));
+        QVERIFY(!report.value("themes.json").contains("\"mine\""));
+        QCOMPARE(report.value("not-copied.txt"), QByteArray("notes"));
+    }
+
+    void backendScansAndPacks() {
+        QTemporaryDir dir;
+        const QString home = dir.filePath("home"), out = dir.filePath("out");
+        put(home, "Documents/letter.txt", "dear");
+        put(home, ".ssh/id_ed25519", "secret");
+        QDir().mkpath(out);
+        Backend backend(nullptr, home, dir.filePath("omarchy"));
+        backend.partSize = 64 * 1024;
+        backend.scan();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.page(), QString("choose"), 30000);
+
+        // The Pack button says what's missing, one thing at a time.
+        QCOMPARE(backend.packBlocker(), QString("Choose where to save the package."));
+        backend.setDestination(out);
+        QCOMPARE(backend.packBlocker(), QString());
+        backend.model()->setEncrypted(true);
+        QCOMPARE(backend.packBlocker(), QString("Type a password for the package."));
+        backend.setProperty("password", "one");
+        backend.setProperty("passwordAgain", "two");
+        QCOMPARE(backend.packBlocker(), QString("The two passwords don't match."));
+        backend.setProperty("passwordAgain", "one");
+        QCOMPARE(backend.packBlocker(), QString("Tick “I've saved this password” to go on."));
+        backend.setProperty("passwordSaved", true);
+        QVERIFY(backend.packBlocker().startsWith("Encrypted packages"));  // not built yet (§11c)
+        backend.model()->setEncrypted(false);
+
+        backend.pack();
+        QCOMPARE(backend.page(), QString("packing"));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.page(), QString("packed"), 30000);
+        QVERIFY2(backend.error().isEmpty(), qPrintable(backend.error()));
+        const QString folder = out + '/' + backend.packageName();
+        QCOMPARE(backend.packagePath(), folder);
+        QVERIFY(QFile::exists(folder + '/' + backend.packageName() + ".omamove"));
+        QVERIFY(backend.partsVerified() >= 1);
+        QCOMPARE(backend.done(), backend.total());
+
+        // The secret stayed home: it is locked while encryption is off.
+        QProcess list;
+        list.setWorkingDirectory(folder);
+        list.start("sh", {"-c", "for f in *.omamove.0*; do bsdtar -tf \"$f\"; done"});
+        QVERIFY(list.waitForFinished());
+        const QString members = QString::fromUtf8(list.readAllStandardOutput());
+        QVERIFY2(members.contains("Documents/letter.txt"), qPrintable(members));
+        QVERIFY(!members.contains("id_ed25519"));
+
+        // Back to the list, and the same name today is refused rather than overwritten.
+        backend.backToStart();
+        QCOMPARE(backend.page(), QString("choose"));
     }
 
     void themeFallsBack() {
@@ -594,7 +739,12 @@ private slots:
             QVERIFY2(resumed.status == PackageWriter::Result::Done, qPrintable(resumed.error));
             QVERIFY(PackageWriter::unfinished(out, options.name).isEmpty());
             QVERIFY(recoverByHand(out, options.name));
-            QCOMPARE(snapshot(out + "/restored/files"), before);
+            const QMap<QString, QString> after = snapshot(out + "/restored/files");
+            QStringList differ;
+            for (const QString &path : QSet<QString>(before.keyBegin(), before.keyEnd()) | QSet<QString>(after.keyBegin(), after.keyEnd()))
+                if (before.value(path) != after.value(path))
+                    differ << path + ": " + before.value(path) + " became " + after.value(path);
+            QVERIFY2(differ.isEmpty(), qPrintable(QString::number(stop) + '\n' + differ.join('\n')));
         }
     }
 
@@ -766,7 +916,15 @@ private slots:
         // plural forms, and nothing else is.
         const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
         QStringList problems;
-        const QMap<QString, bool> used = translatables(sources, &problems);
+        QMap<QString, bool> used = translatables(sources, &problems);
+        // The catalogue's labels are shown translated too.
+        const QJsonObject catalogue = Scanner::loadCatalogue(sources + "/catalogue.json");
+        for (const QJsonValue &group : catalogue.value("groups").toArray())
+            used.insert(group.toObject().value("label").toString(), false);
+        for (const QJsonValue &entry : catalogue.value("entries").toArray())
+            for (const char *key : {"label", "app"})
+                if (const QString text = entry.toObject().value(key).toString(); !text.isEmpty())
+                    used.insert(text, false);
         const QJsonObject english = readCatalog(sources + "/i18n/en.json");
         for (auto it = used.begin(); it != used.end(); ++it) {
             const QJsonValue value = english.value(it.key());
@@ -832,12 +990,13 @@ private slots:
     }
 
     void windowLoadsAndAnswersTheKeyboard() {
-        // A temp language and theme, so the test never depends on the desktop's.
+        // A temp language, theme and home, so the test never depends on the desktop's.
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend;
+        put(dir.filePath("home"), "Documents/letter.txt", "dear");
+        Backend backend(nullptr, dir.filePath("home"), dir.filePath("omarchy"));
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -848,6 +1007,7 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("packModel", backend.model());
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -862,17 +1022,32 @@ private slots:
         QCOMPARE(font.family(), QString("monospace"));
         QCOMPARE(font.pixelSize(), theme.textSize());
 
-        auto *count = item(window->contentItem(), "count");
-        QVERIFY(count);
+        // P scans, and the list takes the keyboard.
+        QTest::keyClick(window, Qt::Key_P);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.page(), QString("choose"), 30000);
+        auto *blocker = item(window->contentItem(), "packBlocker");
+        QVERIFY(blocker);
+        QCOMPARE(blocker->property("text").toString(), QString("Choose where to save the package."));
+        QTRY_VERIFY(item(window->contentItem(), "itemList")->hasActiveFocus());
+        const int ticked = backend.model()->selectedCount();
+        QVERIFY(ticked > 0);
+        QTest::keyClick(window, Qt::Key_Space);  // the first group, all of it
+        QCOMPARE(backend.model()->selectedCount(), ticked - 1);  // Documents
         QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("1 press"));
-        QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("2 presses"));
-        QCOMPARE(backend.count(), 2);
+        QCOMPARE(backend.model()->selectedCount(), ticked);
 
-        // The caption reads on the accent: black on the fallback yellow.
-        auto *button = item(window->contentItem(), "countButton");
+        // E turns encryption on, and the password fields appear.
+        backend.setDestination(dir.path());
+        QTest::keyClick(window, Qt::Key_E);
+        QVERIFY(backend.model()->encrypted());
+        QTRY_VERIFY(item(window->contentItem(), "password")->isVisible());
+        QCOMPARE(blocker->property("text").toString(), QString("Type a password for the package."));
+
+        // The Pack caption reads on the accent: black on the fallback yellow.
+        backend.model()->setEncrypted(false);
+        auto *button = item(window->contentItem(), "packButton");
         QVERIFY(button);
+        QTRY_VERIFY(button->isEnabled());
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
 
@@ -882,6 +1057,9 @@ private slots:
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
+        QCOMPARE(backend.page(), QString("choose"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(backend.page(), QString("start"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

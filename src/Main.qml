@@ -5,10 +5,10 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
-    width: 960
-    height: 680
-    minimumWidth: 640
-    minimumHeight: 460
+    width: 1100
+    height: 760
+    minimumWidth: 860
+    minimumHeight: 560
     visible: true
     title: "Omamove"
     color: theme.background
@@ -23,9 +23,84 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
 
-    Shortcut { sequence: "?"; onActivated: help.opened ? help.close() : help.open() }
-    Shortcut { sequence: "Q"; onActivated: Qt.quit() }
-    Shortcut { sequence: "Space"; onActivated: backend.primaryAction() }
+    // One type scale from the shell's text size, so every screen grows with it.
+    readonly property int textSize: theme.textSize
+    readonly property int titleSize: Math.round(textSize * 2)
+    readonly property int headingSize: Math.round(textSize * 1.25)
+    readonly property int smallSize: Math.max(10, Math.round(textSize * 0.9))
+    readonly property int gap: Math.round(textSize * 1.5)
+    readonly property color dim: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.62)
+    readonly property color rule: theme.colors.selection
+    readonly property bool typing: activeFocusItem instanceof TextInput
+
+    function formatSize(bytes) {
+        return Qt.locale().formattedDataSize(bytes, bytes >= 1e9 ? 1 : 0, Locale.DataSizeSIFormat)
+    }
+
+    // Each tag keeps one theme color everywhere it appears.
+    function tagColor(kind) {
+        switch (kind) {
+        case "changed": return theme.colors.yellow
+        case "hardware": return theme.colors.magenta
+        case "reinstall": return theme.colors.blue
+        case "handmade": return theme.colors.cyan
+        case "large": return theme.colors.orange
+        case "locked": return theme.colors.red
+        default: return theme.colors.muted
+        }
+    }
+
+    function tagName(kind) {
+        switch (kind) {
+        case "changed": return qsTr("changed")
+        case "hardware": return qsTr("hardware-specific")
+        case "reinstall": return qsTr("reinstall")
+        case "handmade": return qsTr("made by hand")
+        case "large": return qsTr("large")
+        case "locked": return qsTr("locked")
+        default: return qsTr("note only")
+        }
+    }
+
+    function quit() {
+        if (backend.page === "packing")
+            quitQuestion.open()
+        else
+            Qt.quit()
+    }
+
+    Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.quit() }
+    Shortcut {
+        sequences: ["P", "Space"]
+        enabled: backend.page === "start" && !win.typing
+        onActivated: backend.scan()
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: !help.opened && !quitQuestion.opened
+        onActivated: backend.backToStart()
+    }
+    Shortcut {
+        sequences: ["Ctrl+Return", "Ctrl+Enter"]
+        enabled: backend.page === "choose"
+        onActivated: backend.pack()
+    }
+    Shortcut {
+        sequence: "S"
+        enabled: backend.page === "choose" && !win.typing
+        onActivated: backend.chooseDestination()
+    }
+    Shortcut {
+        sequence: "E"
+        enabled: backend.page === "choose" && !win.typing
+        onActivated: packModel.encrypted = !packModel.encrypted
+    }
+    Shortcut {
+        sequence: "C"
+        enabled: backend.page === "choose" && !win.typing
+        onActivated: packModel.changedOnly = !packModel.changedOnly
+    }
 
     // Right-to-left languages mirror the window; the Translator sets the
     // application's layout direction.
@@ -34,39 +109,14 @@ ApplicationWindow {
         LayoutMirroring.enabled: win.rightToLeft
         LayoutMirroring.childrenInherit: true
 
-        // The app's one job goes here.
-        ColumnLayout {
-            anchors.centerIn: parent
-            spacing: 24
+        StackLayout {
+            anchors.fill: parent
+            currentIndex: backend.page === "choose" ? 1
+                        : ["packing", "packed", "stopped", "failed"].indexOf(backend.page) >= 0 ? 2 : 0
 
-            Label {
-                objectName: "count"
-                Layout.alignment: Qt.AlignHCenter
-                text: qsTr("%Ln presses", "", backend.count)
-                font.pixelSize: 32
-            }
-
-            Button {
-                id: countButton
-                objectName: "countButton"
-                Layout.alignment: Qt.AlignHCenter
-                text: qsTr("Count")
-                highlighted: true
-                // Material.roundedScale isn't inherited, and takes a binding,
-                // not a literal number.
-                Material.roundedScale: theme.radius
-                focusPolicy: Qt.NoFocus
-                onClicked: backend.primaryAction()
-                // A highlighted button colors its caption by Material's own
-                // rule, not Material.foreground, so it can't read on every accent.
-                contentItem: Label {
-                    text: countButton.text
-                    font: countButton.font
-                    color: theme.accentForeground
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
-            }
+            StartPage {}
+            ChoosePage {}
+            PackingPage {}
         }
     }
 
@@ -76,10 +126,12 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.gap
+        // Material's own overlay lightens a dark window; dim it instead.
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
         background: Rectangle {
             color: theme.background
-            border.color: theme.colors.selection
+            border.color: win.rule
             radius: theme.radius
         }
 
@@ -92,16 +144,23 @@ ApplicationWindow {
 
             Repeater {
                 model: [
-                    { keys: "Space", action: qsTr("Count one more") },
+                    { keys: "P", action: qsTr("Pack this computer") },
+                    { keys: "Space", action: qsTr("Tick or untick the selected line") },
+                    { keys: "← →", action: qsTr("Close or open a group") },
+                    { keys: "C", action: qsTr("Show everything, or only what changed") },
+                    { keys: "S", action: qsTr("Choose where to save the package") },
+                    { keys: "E", action: qsTr("Turn encryption on or off") },
+                    { keys: "Ctrl+Enter", action: qsTr("Pack") },
+                    { keys: "Esc", action: qsTr("Go back") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
                 ]
                 delegate: RowLayout {
                     required property var modelData
-                    spacing: 24
+                    spacing: win.gap
 
                     Label {
-                        Layout.preferredWidth: 64
+                        Layout.preferredWidth: win.textSize * 9
                         text: modelData.keys
                         color: theme.accent
                         font.bold: true
@@ -109,6 +168,44 @@ ApplicationWindow {
                     Label { text: modelData.action }
                 }
             }
+        }
+    }
+
+    Dialog {
+        id: quitQuestion
+        objectName: "quitQuestion"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: qsTr("Stop packing and quit?")
+        Material.roundedScale: theme.radius
+        // Material's own overlay lightens a dark window; dim it instead.
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
+
+        Label {
+            LayoutMirroring.enabled: win.rightToLeft
+            width: win.textSize * 30
+            wrapMode: Text.Wrap
+            text: qsTr("Pack again to the same folder today to carry on from the last checked part.")
+        }
+
+        // Escape keeps packing: the answer that loses nothing.
+        footer: DialogButtonBox {
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+            Button {
+                text: qsTr("Keep packing")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                Material.roundedScale: theme.radius
+            }
+            Button {
+                text: qsTr("Stop and quit")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                Material.roundedScale: theme.radius
+            }
+        }
+        onAccepted: {
+            backend.stop()
+            Qt.quit()
         }
     }
 }

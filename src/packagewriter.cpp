@@ -360,6 +360,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     for (const Planned &planned : plan)
         total += planned.size;
 
+    int current = -1;
     while (state.next < plan.size()) {
         const qint64 number = state.parts.size() + 1;
         Sink sink;
@@ -401,6 +402,8 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
 
         while (next.next < plan.size()) {
             const Planned &planned = plan[next.next];
+            if (planned.item != current && options.working)
+                options.working(state.items[current = planned.item].toObject());
             const QString source = options.home + '/' + planned.path;
             const QString name = QStringLiteral("files/") + planned.path;
             Stat st = lstatOf(source);
@@ -545,6 +548,8 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         if (!saveJson(paths.progress(), toJson(next)))
             return fail(writeError);
         state = next;
+        if (options.verified)
+            options.verified(int(number));
     }
 
     // Everything is in the parts: write the index last, then the README.
@@ -670,7 +675,7 @@ QString readme(const QString &name)
                "    mkdir restored && cd restored\n"
                "    for p in ../%1.omamove.[0-9][0-9][0-9]; do zstd -dc -- \"$p\" | tar -x; done\n"
                "    find files -name '*.omamove-piece-0001' -print0 | while IFS= read -r -d '' first; do\n"
-               "      f=${first%.omamove-piece-0001}; cat -- \"$f\".omamove-piece-* > \"$f\" && rm -- \"$f\".omamove-piece-*\n"
+               "      f=${first%.omamove-piece-0001}; cat -- \"$f\".omamove-piece-* > \"$f\" && touch -r \"$first\" -- \"$f\" && rm -- \"$f\".omamove-piece-*\n"
                "    done\n"
                "\n"
                "Your files are then in restored/files, laid out as they were in your home folder.\n"

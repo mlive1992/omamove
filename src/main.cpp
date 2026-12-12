@@ -13,6 +13,7 @@
 
 #include "backend.h"
 #include "diagnosticlog.h"
+#include "portalfilepicker.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -38,7 +39,8 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    Backend backend;
+    PortalFilePicker picker;
+    Backend backend(&picker);
 
     // The interface uses the Omarchy font: `omarchy font set` points the
     // fontconfig monospace family at the chosen font, so asking for that family
@@ -58,6 +60,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("packModel", backend.model());
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
@@ -76,7 +79,8 @@ int main(int argc, char *argv[]) {
                 for (QObject *shortcut : engine.rootObjects().constFirst()->findChildren<QObject *>()) {
                     if (qstrcmp(shortcut->metaObject()->className(), "QQuickShortcut") == 0
                         && shortcut->property("enabled").toBool()
-                        && QKeySequence(shortcut->property("sequence").toString()) == key) {
+                        && (QKeySequence(shortcut->property("sequence").toString()) == key
+                            || shortcut->property("sequences").toStringList().contains(key.toString()))) {
                         QMetaObject::invokeMethod(shortcut, "activated");
                         break;
                     }
