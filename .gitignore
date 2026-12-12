@@ -1,1 +1,5 @@
 /build/
+
+# Design notes and sketches stay local, out of the repository.
+/docs/
+/mockups/
