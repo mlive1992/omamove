@@ -2,7 +2,6 @@
 Type=Application
 Name=Omamove
 Comment=Move your setup to a new Omarchy install
-Comment[da]=Flyt din opsætning til en ny Omarchy-installation
 Exec=omamove %f
 Icon=omamove
 Terminal=false
