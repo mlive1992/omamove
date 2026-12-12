@@ -1,5 +1,6 @@
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -16,6 +17,8 @@
 #include "backend.h"
 #include "diagnosticlog.h"
 #include "pathsafety.h"
+#include "scanner.h"
+#include "systemfacts.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -24,6 +27,18 @@ namespace {
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+// Writes a file under root, making its folders.
+bool put(const QString &root, const QString &rel, const QByteArray &contents = "x") {
+    return QDir(root).mkpath(QFileInfo(rel).path()) && write(root + '/' + rel, contents);
+}
+
+const Scanner::Item *find(const QList<Scanner::Item> &items, const QString &id) {
+    for (const Scanner::Item &item : items)
+        if (item.id == id)
+            return &item;
+    return nullptr;
 }
 
 int lines(const QString &path) {
@@ -236,6 +251,179 @@ private slots:
         QVERIFY(!PathSafety::createSafeParents(home.path(), "link/escaped", &error));
         QVERIFY(!QFileInfo::exists(outside.filePath("escaped")));
         QVERIFY(!PathSafety::createSafeParents(home.path(), "../escaped", &error));
+    }
+
+    void catalogueIsWellFormed() {
+        const QJsonObject catalogue = Scanner::loadCatalogue();
+        QSet<QString> groups, ids;
+        for (const QJsonValue &group : catalogue.value("groups").toArray())
+            groups << group.toObject().value("id").toString();
+        const QJsonArray entries = catalogue.value("entries").toArray();
+        QVERIFY(entries.size() > 20);
+        for (const QJsonValue &value : entries) {
+            const QJsonObject entry = value.toObject();
+            const QString id = entry.value("id").toString();
+            QVERIFY2(!ids.contains(id), qPrintable("duplicate id " + id));
+            ids << id;
+            QVERIFY2(groups.contains(entry.value("group").toString()), qPrintable(id));
+            QVERIFY2(QStringList({"copy", "secret"}).contains(entry.value("travel").toString()), qPrintable(id));
+            QVERIFY2(!entry.value("label").toString().isEmpty(), qPrintable(id));
+            for (const QJsonValue &glob : entry.value("include").toArray())
+                QVERIFY2(!glob.toString().startsWith('*') && !glob.toString().startsWith('/'), qPrintable(id));
+        }
+        QVERIFY(!catalogue.value("notes").toArray().isEmpty());
+    }
+
+    void globsMatchLikeTheCatalogueSays() {
+        QVERIFY(Scanner::globRegex(".config/zen/*/places.sqlite*").match(".config/zen/a b/places.sqlite-wal").hasMatch());
+        QVERIFY(!Scanner::globRegex(".config/zen/*/places.sqlite*").match(".config/zen/a/b/places.sqlite").hasMatch());
+        QVERIFY(Scanner::globRegex(".config/hypr").match(".config/hypr/sub/x.lua").hasMatch());
+        QVERIFY(!Scanner::globRegex(".config/hypr").match(".config/hyprland").hasMatch());
+        QVERIFY(Scanner::globRegex("**/Cache").match("Cache").hasMatch());
+        QVERIFY(Scanner::globRegex("**/Cache").match(".config/x/Default/Cache/data_1").hasMatch());
+        QVERIFY(!Scanner::globRegex("**/Cache").match(".config/x/CacheStorage").hasMatch());
+        QVERIFY(Scanner::globRegex(".config/a+b (1)").match(".config/a+b (1)").hasMatch());
+    }
+
+    void scannerSortsAFakeHome() {
+        QTemporaryDir dir;
+        const QString home = dir.filePath("home"), defaults = dir.filePath("omarchy/config");
+        QVERIFY(put(defaults, "hypr/bindings.lua", "same"));
+        QVERIFY(put(home, ".config/hypr/bindings.lua", "same"));
+        QVERIFY(put(home, ".config/hypr/monitors.lua"));
+        QVERIFY(put(home, ".config/hypr/my-rules.lua"));
+        QVERIFY(put(home, ".ssh/id_ed25519"));
+        QVERIFY(put(home, ".claude/.credentials.json"));
+        QVERIFY(put(home, ".claude/.credentials.json.tmp.1234"));
+        QVERIFY(put(home, ".claude/settings.json"));
+        QVERIFY(put(home, ".claude/projects/-home-me/memory/note.md"));
+        QVERIFY(put(home, ".claude/projects/-home-me/session.jsonl"));
+        QVERIFY(put(home, ".config/BraveSoftware/Brave-Browser/Default/Login Data"));
+        QVERIFY(put(home, ".config/BraveSoftware/Brave-Browser/Default/Bookmarks"));
+        QVERIFY(put(home, ".config/BraveSoftware/Brave-Browser/Default/Cache/data_1"));
+        QVERIFY(put(home, ".config/someapp/app.conf", "12345"));
+        QVERIFY(put(home, ".config/someapp/node_modules/dep.js"));
+        QVERIFY(put(home, ".local/share/otherapp/data.db"));
+        QVERIFY(put(home, ".cache/thumbs/a.png"));
+        QVERIFY(put(home, ".bash_history"));
+        QVERIFY(put(home, ".hidden-notes"));
+        QVERIFY(put(home, ".config/filezilla/recentservers.xml"));
+        QVERIFY(put(home, ".config/filezilla/filezilla.xml"));
+        QVERIFY(put(home, ".thunderbird/a.default/logins.json"));
+        QVERIFY(put(home, ".thunderbird/a.default/Mail/Inbox"));
+        QVERIFY(put(home, "Documents/letter.txt"));
+        QVERIFY(put(home, "Projects/app/build/out.o"));
+        QVERIFY(put(home, "todo.txt"));
+        QVERIFY(QDir(home).mkpath("Videos"));
+        QVERIFY(QFile::link("/nowhere", home + "/broken-link"));
+
+        const QList<Scanner::Item> items = Scanner::scan(Scanner::loadCatalogue(), home, defaults);
+        const auto paths = [&](const QString &id) {
+            const auto *found = find(items, id);
+            QStringList out = found ? found->paths : QStringList{"<missing " + id + ">"};
+            out.sort();
+            return out;
+        };
+
+        // Secrets land in secret items, never in the ordinary ones beside them.
+        QCOMPARE(paths("secret.ssh"), QStringList{".ssh/id_ed25519"});
+        QCOMPARE(paths("agents.claude-code.token"), QStringList{".claude/.credentials.json"});
+        QCOMPARE(paths("browsers.chromium-family.secrets"), QStringList{".config/BraveSoftware/Brave-Browser/Default/Login Data"});
+        QCOMPARE(paths("browsers.brave"), QStringList{".config/BraveSoftware/Brave-Browser/Default/Bookmarks"});
+        QCOMPARE(find(items, "secret.ssh")->travel, QString("secret"));
+        // Memory is a setting; the rest of the projects folder is sessions.
+        QCOMPARE(paths("agents.claude-code.settings"), QStringList({".claude/projects/-home-me/memory/note.md", ".claude/settings.json"}));
+        QCOMPARE(paths("agents.claude-code.sessions"), QStringList{".claude/projects/-home-me/session.jsonl"});
+        // Hyprland: monitors are hardware; a file equal to Omarchy's is unchanged.
+        QVERIFY(find(items, "omarchy.monitors")->hardware);
+        QVERIFY(!find(items, "omarchy.input")->changed);
+        QVERIFY(find(items, "omarchy.hyprland")->changed);
+        QCOMPARE(paths("omarchy.hyprland"), QStringList{".config/hypr/my-rules.lua"});
+        // Apps that aren't here have no item.
+        QVERIFY(!find(items, "agents.codex.settings"));
+        QVERIFY(!find(items, "browsers.zen"));
+
+        // Personal files: each visible folder whole, loose files together, empty folders left out.
+        QCOMPARE(find(items, "personal:Projects")->files, 1);
+        QCOMPARE(find(items, "personal:Documents")->tree, QString("Documents"));
+        QVERIFY(!find(items, "personal:Videos"));
+        QCOMPARE(paths("personal:home"), QStringList({"broken-link", "todo.txt"}));
+
+        // Other: unknown folders and hidden files, without caches or rebuildable folders.
+        const auto *someapp = find(items, "other:.config/someapp");
+        QVERIFY(someapp);
+        QCOMPARE(someapp->files, 1);
+        QCOMPARE(someapp->size, 5);
+        QVERIFY(find(items, "other:.local/share/otherapp"));
+        QVERIFY(find(items, "other:.hidden-notes"));
+        // An unknown folder is offered without the secret the catalogue took from it.
+        QCOMPARE(paths("secret.tools"), QStringList{".config/filezilla/recentservers.xml"});
+        QCOMPARE(find(items, "other:.config/filezilla")->files, 1);
+        QCOMPARE(find(items, "other:.thunderbird")->files, 1);
+        for (const Scanner::Item &item : items) {
+            QVERIFY2(item.group != "other" || !item.id.contains(".claude"), qPrintable(item.id));
+            QVERIFY2(!item.id.contains(".cache") && !item.id.contains(".bash_history"), qPrintable(item.id));
+            QVERIFY2(!item.id.contains("BraveSoftware") || item.group != "other", qPrintable(item.id));
+            for (const QString &path : item.paths)
+                QVERIFY2(!path.contains("/Cache/") && !path.contains(".tmp."), qPrintable(path));
+        }
+    }
+
+    void pluginsAndThemesKnowWhereTheyCameFrom() {
+        QTemporaryDir dir;
+        const QString home = QDir(dir.path()).canonicalPath();
+        const QString plugins = home + "/.config/omarchy/plugins";
+        QVERIFY(put(plugins, "from.git/.git/config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.com/p.git\n"));
+        QVERIFY(put(plugins, "by.hand/manifest.json"));
+        QVERIFY(put(plugins, ".old.lock.bak/manifest.json"));
+        QVERIFY(put(home, "Projects/mine/manifest.json"));
+        QVERIFY(QFile::link(home + "/Projects/mine", plugins + "/linked.home"));
+        QVERIFY(QFile::link("/usr/share/some-package/plugin", plugins + "/linked.package"));
+
+        const QList<SystemFacts::Source> found = SystemFacts::sources(home, ".config/omarchy/plugins");
+        QStringList seen;
+        for (const SystemFacts::Source &source : found)
+            seen << source.name + "=" + source.kind + ":" + source.url + source.target;
+        QCOMPARE(seen, QStringList({"by.hand=hand-made:", "from.git=git:https://example.com/p.git",
+                                    "linked.home=link:" + home + "/Projects/mine",
+                                    "linked.package=package:/usr/share/some-package/plugin"}));
+        QVERIFY(SystemFacts::sources(home, ".config/omarchy/themes").isEmpty());
+    }
+
+    void webAppsComeFromTheirLaunchers() {
+        QTemporaryDir dir;
+        const QString home = dir.path();
+        QVERIFY(put(home, ".local/share/applications/Chat.desktop",
+                    "[Desktop Entry]\nName=Chat\nExec=omarchy-launch-webapp https://chat.example.com/a,b\nIcon=chat\n"
+                    "[Desktop Action New]\nName=Other\n"));
+        QVERIFY(put(home, ".local/share/icons/hicolor/256x256/apps/chat.png"));
+        QVERIFY(put(home, ".local/share/applications/Editor.desktop", "[Desktop Entry]\nName=Editor\nExec=nvim %F\n"));
+        const QList<SystemFacts::WebApp> apps = SystemFacts::webApps(home);
+        QCOMPARE(apps.size(), 1);
+        QCOMPARE(apps[0].name, QString("Chat"));
+        QCOMPARE(apps[0].url, QString("https://chat.example.com/a,b"));
+        QCOMPARE(apps[0].iconFile, QString(".local/share/icons/hicolor/256x256/apps/chat.png"));
+    }
+
+    void packagesSkipOmarchysOwn() {
+        QTemporaryDir dir;
+        QVERIFY(put(dir.path(), "install/omarchy-base.packages", "# comment\nhyprland\nomarchy  # trailing\n\n"));
+        QVERIFY(put(dir.path(), "install/omarchy-other.packages", "ghostty\n"));
+        const QSet<QString> omarchy = SystemFacts::omarchyPackages(dir.path());
+        QCOMPARE(omarchy, QSet<QString>({"hyprland", "omarchy", "ghostty"}));
+        QCOMPARE(SystemFacts::packagesBeyond("hyprland\nsteam\n\nomarchy\nobs-studio\n", omarchy),
+                 QStringList({"steam", "obs-studio"}));
+    }
+
+    void notedReportSaysWhatItCouldNotRead() {
+        const QJsonArray notes = QJsonDocument::fromJson(R"([
+            {"label": "Said", "command": ["echo", "hello"]},
+            {"label": "Missing", "command": ["omamove-no-such-tool"]},
+            {"label": "Failed", "command": ["false"]}])").array();
+        const QString report = SystemFacts::notedReport(notes);
+        QVERIFY2(report.contains("## Said\n$ echo hello\nhello\n"), qPrintable(report));
+        QVERIFY2(report.contains("(omamove-no-such-tool is not installed)"), qPrintable(report));
+        QVERIFY2(report.contains("## Failed\n$ false\n(could not be read)"), qPrintable(report));
     }
 
     void diagnosticLogIsPrivate() {

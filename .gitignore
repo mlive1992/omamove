@@ -3,3 +3,6 @@
 # Design notes and sketches stay local, out of the repository.
 /docs/
 /mockups/
+
+# Local codebase graph (graphify)
+/graphify-out/
