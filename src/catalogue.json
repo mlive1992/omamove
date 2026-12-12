@@ -74,6 +74,8 @@
       "include": [".config/mimeapps.list", ".config/hyprland-mimeapps.list"] },
     { "id": "apps.tools", "group": "apps", "label": "btop · lazygit · lazydocker · mpv · imv", "travel": "copy", "defaults": true,
       "include": [".config/btop", ".config/lazygit", ".config/lazydocker", ".config/mpv", ".config/imv"] },
+    { "id": "apps.gh", "group": "apps", "label": "GitHub CLI settings", "travel": "copy",
+      "include": [".config/gh"] },
 
     { "id": "agents.claude-code.settings", "group": "agents", "app": "Claude Code", "label": "Settings, skills, memory", "travel": "copy", "rewrite": true,
       "include": [".claude/CLAUDE.md", ".claude/settings.json", ".claude/settings.local.json", ".claude/agents", ".claude/hooks", ".claude/skills", ".claude/plugins", ".claude/themes", ".claude/projects/*/memory"],

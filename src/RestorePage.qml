@@ -480,6 +480,10 @@ Item {
                                 color: win.dim
                                 text: (summary.o.failed || []).length > 0 ? qsTr("%Ln things couldn't be done", "", summary.o.failed.length)
                                     : (summary.o.notes || []).length > 0 ? summary.o.notes[summary.o.notes.length - 1]
+                                    : summary.o.written > 0 && (summary.o.skipped || []).length > 0
+                                    ? qsTr("%1 files written; %2 already here were kept")
+                                          .arg(summary.o.written.toLocaleString(Qt.locale(), 'f', 0))
+                                          .arg(summary.o.skipped.length.toLocaleString(Qt.locale(), 'f', 0))
                                     : summary.o.written > 0 ? qsTr("%Ln files written", "", summary.o.written)
                                     : qsTr("Done")
                             }

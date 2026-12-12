@@ -225,6 +225,11 @@ void Backend::pack()
                       {"omarchyVersion", m_omarchyVersion},
                       {"user", userName()},
                       {"home", m_home},
+                      // The theme in use, switched on again when the settings are restored.
+                      {"theme", [this] {
+                           QFile name(m_home + QStringLiteral("/.local/state/omarchy/current/theme.name"));
+                           return name.open(QIODevice::ReadOnly) ? QString::fromUtf8(name.readAll()).trimmed() : QString();
+                       }()},
                       {"hostname", QSysInfo::machineHostName()},
                       {"created", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}};
     const QList<Scanner::Item> items = m_model.selectedItems();

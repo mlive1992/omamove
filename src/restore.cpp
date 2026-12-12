@@ -191,8 +191,13 @@ bool rewrites(const QJsonObject &member, const ItemInfo &item, const QString &fr
 // starting files, or the ~/.XCompose Omarchy's installer writes.
 bool isDefault(const QString &rel, const Restore::Options &options)
 {
+    // Made by a fresh install's first login rather than copied from Omarchy's
+    // defaults: the empty login keyring and Omarchy's default apps.
+    static const QStringList firstLogin{QStringLiteral(".XCompose"), QStringLiteral(".config/mimeapps.list"),
+                                        QStringLiteral(".local/share/keyrings/Default_keyring.keyring"),
+                                        QStringLiteral(".local/share/keyrings/default")};
     return (rel.startsWith(QLatin1String(".config/")) && exists(options.omarchyConfig + '/' + rel.mid(8)))
-        || (!options.skel.isEmpty() && exists(options.skel + '/' + rel)) || rel == QLatin1String(".XCompose");
+        || (!options.skel.isEmpty() && exists(options.skel + '/' + rel)) || firstLogin.contains(rel);
 }
 
 void setTimes(int fd, const QJsonObject &member)

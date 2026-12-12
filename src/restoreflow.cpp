@@ -62,7 +62,7 @@ RestoreSteps::Step stepOf(const QJsonObject &item)
     const QString group = item.value("group").toString(), id = item.value("id").toString();
     if (group == QLatin1String("personal"))
         return RestoreSteps::Personal;
-    if (group == QLatin1String("secrets"))
+    if (group == QLatin1String("secrets") || item.value("travel").toString() == QLatin1String("secret"))
         return RestoreSteps::Secrets;
     if (id.startsWith(QLatin1String("handmade.")))
         return RestoreSteps::PluginsThemes;

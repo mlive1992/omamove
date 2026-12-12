@@ -202,6 +202,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"omarchy-theme-set", "true"},
         {"hyprctl", "case $1 in configerrors) cat \"$F/errors\" 2>/dev/null || echo 'no errors';; reload) [ -f \"$F/errors-after\" ] && cp \"$F/errors-after\" \"$F/errors\"; true;; esac"},
         {"omarchy-shell", "true"},
+        {"omarchy-show-done", "true"},
     };
     for (auto it = scripts.begin(); it != scripts.end(); ++it) {
         const QString path = bin + '/' + it.key();
@@ -247,8 +248,15 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     monitors.paths = {".config/hypr/monitors.lua"};
     packed << mine << icons << monitors;
     PackageWriter::Options options = packOptions(old, dir + "/package");
-    options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}};
+    options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}, {"theme", "mine"}};
     options.password = password;
+    put(old, ".local/state/omarchy/settings/font", "JetBrainsMono\n");
+    Scanner::Item state;
+    state.id = "omarchy.state";
+    state.group = "omarchy";
+    state.travel = "copy";
+    state.tree = ".local/state/omarchy/settings";
+    packed << state;
     if (!password.isEmpty()) {
         put(old, ".ssh/id_ed25519", "secret\n");
         Scanner::Item ssh;
@@ -256,7 +264,22 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
         ssh.group = "secrets";
         ssh.travel = "copy";
         ssh.tree = ".ssh";
-        packed << ssh;
+        // A login keyring, a browser login (a secret outside the Secrets group) and default apps.
+        put(old, ".local/share/keyrings/Default_keyring.keyring", "old keyring\n");
+        Scanner::Item keyring;
+        keyring.id = "secret.keyring";
+        keyring.group = "secrets";
+        keyring.travel = "secret";
+        keyring.paths = {".local/share/keyrings/Default_keyring.keyring"};
+        put(old, ".config/chromium/Default/Login Data", "logins\n");
+        Scanner::Item logins;
+        logins.id = "browsers.chromium-family.secrets";
+        logins.group = "browsers";
+        logins.travel = "secret";
+        logins.paths = {".config/chromium/Default/Login Data"};
+        put(old, ".config/mimeapps.list", "[Default Applications]\ntext/html=brave.desktop\n");
+        packed[1].paths << ".config/mimeapps.list";
+        packed << ssh << keyring << logins;
     }
     options.report = {
         {"packages.txt", "steam\nghost\ngit\n"},
@@ -268,7 +291,7 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     };
     if (PackageWriter::pack(packed, options).status != PackageWriter::Result::Done)
         return {};
-    *items = {"personal:Docs", "apps.app", "handmade.themes.mine", "reinstall.webapps", "reinstall.repo", "reinstall.aur",
+    *items = {"personal:Docs", "apps.app", "omarchy.state", "handmade.themes.mine", "reinstall.webapps", "reinstall.repo", "reinstall.aur",
               "reinstall.flatpak", "reinstall.plugins", "reinstall.themes"};
     return dir + "/package/test-2026-12-12.omamove";
 }
@@ -718,6 +741,8 @@ private slots:
         QVERIFY(put(home, "Documents/letter.txt"));
         QVERIFY(put(home, "Projects/app/build/out.o"));
         QVERIFY(put(home, "todo.txt"));
+        QVERIFY(put(home, ".config/gh/hosts.yml"));
+        QVERIFY(put(home, ".config/gh/config.yml"));
         QVERIFY(put(home, ".config/uwsm/default"));
         QVERIFY(put(home, ".config/uwsm/env.d/10-gpu-renderer"));
         QVERIFY(QDir(home).mkpath("Videos"));
@@ -734,6 +759,9 @@ private slots:
         // The session's graphics card setup names this machine's cards, and stops
         // Hyprland starting anywhere else, so it's never packed; the rest of uwsm is.
         QCOMPARE(paths("omarchy.state"), QStringList{".config/uwsm/default"});
+        // GitHub CLI's settings travel as settings; its token stays a secret.
+        QCOMPARE(paths("apps.gh"), QStringList{".config/gh/config.yml"});
+        QCOMPARE(paths("secret.gh"), QStringList{".config/gh/hosts.yml"});
         for (const Scanner::Item &item : items)
             QVERIFY2(!item.paths.contains(".config/uwsm/env.d/10-gpu-renderer"), qPrintable(item.id));
 
@@ -1173,6 +1201,8 @@ private slots:
         write(fake + "/snapshot-code", "127");
         QVERIFY(runStep(steps));
         QVERIFY(!steps.outcome(RestoreSteps::Snapshot).ok);
+        // The step ends after Omarchy's Done prompt, which the script shows itself.
+        QVERIFY(readFile(fake + "/log").contains("omarchy-show-done 127\n"));
         steps.next();
         QCOMPARE(steps.step(), RestoreSteps::Snapshot);
         steps.skipSnapshot();
@@ -1191,8 +1221,11 @@ private slots:
         steps.next();
 
         // 4: plugins are added the way Omarchy adds them, asking first: never with --yes.
+        // Saying no to one is noted, not counted as a failure.
+        write(fake + "/fail", "omarchy-plugin-add\n");
         QVERIFY(runStep(steps));
         const RestoreSteps::Outcome plugins = steps.outcome(RestoreSteps::PluginsThemes);
+        QVERIFY(plugins.notes.contains("weather wasn't added: you said no, or it couldn't be fetched from https://example.com/weather.git."));
         QVERIFY(readFile(fake + "/log").contains("omarchy-plugin-add https://example.com/weather.git\n"));
         QVERIFY(readFile(fake + "/log").contains("omarchy-theme-install https://example.com/tokyo.git\n"));
         QCOMPARE(plugins.failed, QStringList({"linked was a link to /srv/themes/linked on the old computer, so it can't be brought."}));
@@ -1203,6 +1236,8 @@ private slots:
         write(fake + "/errors-after", "hyprland.lua:3: unknown option\n");
         QVERIFY(runStep(steps));
         QCOMPARE(steps.outcome(RestoreSteps::Settings).failed, QStringList({"hyprland.lua:3: unknown option"}));
+        // The old computer's theme is switched on, made by hand and brought in step 4.
+        QVERIFY(readFile(fake + "/log").contains("omarchy-theme-set mine\n"));
         QCOMPARE(readFile(home + "/.config/app/settings.conf"), QByteArray("x=1\n"));
         steps.revertSettings();
         QCOMPARE(readFile(home + "/.config/app/settings.conf"), QByteArray("omarchy default\n"));
@@ -1744,6 +1779,8 @@ private slots:
         QVERIFY(!index.isEmpty());
         const QString home = dir.filePath("home/anna");
         QDir().mkpath(home);
+        put(home, ".local/share/keyrings/Default_keyring.keyring", "new empty keyring\n");
+        put(home, ".config/mimeapps.list", "[Default Applications]\ntext/html=chromium.desktop\n");
         fakeCommands(dir.path(), home);
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
@@ -1809,10 +1846,18 @@ private slots:
             }
             again.next();
         }
-        QCOMPARE(again.checklist().value(0).toMap().value("id").toString(), QString("secrets.ssh"));
+        QStringList secretIds;
+        for (const QVariant &row : again.checklist())
+            secretIds << row.toMap().value("id").toString();
+        QCOMPARE(secretIds, QStringList({"secrets.ssh", "secret.keyring", "browsers.chromium-family.secrets"}));
         again.run();
         QTRY_VERIFY_WITH_TIMEOUT(againFinished(), 30000);
         QCOMPARE(readFile(home + "/.ssh/id_ed25519"), QByteArray("secret\n"));
+        // The first login's own keyring and default apps give way to the package's.
+        QCOMPARE(readFile(home + "/.local/share/keyrings/Default_keyring.keyring"), QByteArray("old keyring\n"));
+        QCOMPARE(readFile(home + "/.config/mimeapps.list"), QByteArray("[Default Applications]\ntext/html=brave.desktop\n"));
+        QCOMPARE(readFile(home + "/.config/chromium/Default/Login Data"), QByteArray("logins\n"));
+        QVERIFY(again.outcomes().value(RestoreSteps::Secrets).toMap().value("notes").toStringList().join(' ').contains("keyring"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

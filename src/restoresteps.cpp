@@ -184,12 +184,17 @@ void RestoreSteps::runInTerminal(const QString &script, const std::function<void
 {
     // Sudo asks in Omarchy's own terminal, never in this window (§11a). The
     // script leaves its exit code behind even when the terminal is closed on it.
+    // It shows Omarchy's Done prompt itself and only then reports, so the step
+    // ends when the terminal does, not while it still waits for a key; exiting
+    // 130 tells Omarchy's wrapper the prompt has been shown.
     const QString path = m_config.state + QStringLiteral("/step.sh"), status = m_config.state + QStringLiteral("/step.status");
     QFile::remove(status);
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
     const QByteArray body = "#!/bin/bash\nstatus=" + quoted(status).toUtf8()
-        + "\ntrap 'code=$?; echo $code > \"$status.tmp\" && mv \"$status.tmp\" \"$status\"' EXIT\n" + script.toUtf8();
+        + "\nfinish() { echo \"$1\" > \"$status.tmp\" && mv \"$status.tmp\" \"$status\"; }"
+          "\ntrap 'finish \"${code:-$?}\"' EXIT\nstep() {\n" + script.toUtf8()
+        + "\n}\nstep\ncode=$?\nomarchy-show-done \"$code\"\nexit 130\n";
     if (!file.open(QIODevice::WriteOnly) || file.write(body) != body.size() || !file.commit()) {
         then(-1);
         return;
@@ -238,6 +243,8 @@ void RestoreSteps::run()
             o.ok = code == 0;
             if (code == 127)
                 o.error = tr("Snapshots aren't set up on this computer, so app installs can't be rolled back.");
+            else if (code > 0 && Restore::inSandbox(m_config.cmdline))
+                o.error = tr("Omarchy Sandbox has no snapshots, so app installs can't be rolled back.");
             else if (code < 0)
                 o.error = tr("Omarchy's terminal couldn't be opened.");
             else if (code != 0)
@@ -289,7 +296,11 @@ void RestoreSteps::run()
                 o.notes << tr("This package isn't encrypted, so it holds no secrets.");
                 return o;
             }
-            return restoreGroups({QStringLiteral("secrets")}, QStringLiteral("secrets"));
+            Outcome o = restoreGroups({QStringLiteral("secrets"), QStringLiteral("agents"), QStringLiteral("browsers")},
+                                      QStringLiteral("secrets"));
+            if (o.ok && m_items.contains(QStringLiteral("secret.keyring")))
+                o.notes << tr("Your login keyring is still locked with your old computer's password. The first app that needs it asks for that password once.");
+            return o;
         }, done);
         break;
     case Finish:
@@ -382,6 +393,11 @@ RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, con
     for (const QJsonValue &value : m_package.manifest.value("items").toArray()) {
         const QJsonObject item = value.toObject();
         const QString id = item.value("id").toString();
+        // Secrets go by kind, wherever their group is: browser logins and sign-in tokens too.
+        const bool secret = item.value("travel").toString() == QLatin1String("secret")
+                            || item.value("group").toString() == QLatin1String("secrets");
+        if (secret != (name == QLatin1String("secrets")))
+            continue;
         if (m_items.contains(id) && (groups.contains(item.value("group").toString()) || groups.contains(id)
                                      || (groups.contains(QStringLiteral("handmade")) && id.startsWith(QLatin1String("handmade.")))))
             ids << id;
@@ -556,8 +572,13 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
         for (const QJsonValue &value : reportJson(m_package, file)) {
             const QJsonObject source = value.toObject();
             const QString name = source.value("name").toString();
-            if (source.value("kind").toString() == QLatin1String("git")
-                && !QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/") + kind + '/' + name))
+            if (source.value("kind").toString() != QLatin1String("git")
+                || QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/") + kind + '/' + name))
+                continue;
+            // A plugin asks first, and saying no exits as a failure does, so it isn't counted as one.
+            if (kind == QLatin1String("plugins"))
+                o.notes << tr("%1 wasn't added: you said no, or it couldn't be fetched from %2.").arg(name, source.value("url").toString());
+            else
                 o.failed << tr("%1 couldn't be added from %2.").arg(name, source.value("url").toString());
         }
     }
@@ -584,6 +605,17 @@ RestoreSteps::Outcome RestoreSteps::settings()
     Outcome o = restoreGroups({"omarchy", "apps", "agents", "browsers", "other"}, QStringLiteral("settings"));
     if (!o.ok)
         return o;
+    // The old computer's theme, once its files are here: built in, or added in step 4.
+    // shortcut: Undo doesn't switch the theme back; record the one before if that's wanted.
+    const QString theme = m_package.manifest.value("theme").toString();
+    if (!theme.isEmpty() && m_items.contains(QStringLiteral("omarchy.state"))) {
+        int code = -1;
+        if (QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/themes/") + theme)
+            || QFileInfo::exists(m_config.omarchyPath + QStringLiteral("/themes/") + theme))
+            output(QStringLiteral("omarchy-theme-set"), {theme}, &code);
+        if (code != 0)
+            o.notes << tr("The theme %1 couldn't be switched on. Pick it, or another, with Super+Ctrl+T.").arg(theme);
+    }
     output(QStringLiteral("hyprctl"), {"reload"});
     const QSet<QString> fresh = errors() - before;
     QStringList found(fresh.begin(), fresh.end());
