@@ -1,14 +1,19 @@
 {
   "%Ln presses": {"one": "%Ln tryk", "other": "%Ln tryk"},
+  "A package named %1 is already in this folder.": "Der ligger allerede en pakke med navnet %1 i denne mappe.",
   "Choose": "Vælg",
   "Choose Where to Save the Package": "Vælg hvor pakken skal gemmes",
   "Could not listen for the portal file picker response.": "Kunne ikke lytte efter svar fra portalens filvælger.",
+  "Could not write to %1.": "Kunne ikke skrive til %1.",
   "Count": "Tæl",
   "Count one more": "Tæl en mere",
   "Open": "Åbn",
   "Open Omamove Package": "Åbn Omamove-pakke",
+  "Part %1 did not read back correctly. The drive may be failing.": "Del %1 kunne ikke læses korrekt tilbage. Drevet er måske ved at svigte.",
+  "Part %1 has changed since it was written. Start the package again.": "Del %1 er ændret, siden den blev skrevet. Start pakken forfra.",
   "Quit": "Afslut",
   "Show or hide the shortcuts": "Vis eller skjul genvejene",
   "The portal file picker failed: %1": "Portalens filvælger fejlede: %1",
+  "The unfinished package's checkpoint can't be read. Start the package again.": "Den ufærdige pakkes kontrolpunkt kan ikke læses. Start pakken forfra.",
   "The XDG desktop portal file chooser is not available.": "XDG-skrivebordsportalens filvælger er ikke tilgængelig."
 }

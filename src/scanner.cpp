@@ -103,6 +103,18 @@ bool differsFromDefault(const QString &home, const QString &omarchyConfig, const
 
 }
 
+void forEachFile(const QString &home, const Item &item, const std::function<void(const QString &)> &visit)
+{
+    if (item.tree.isEmpty()) {
+        for (const QString &rel : item.paths)
+            visit(rel);
+        return;
+    }
+    const QSet<QString> excluded(item.excluded.begin(), item.excluded.end());
+    walk(home, item.tree, [&](const QString &rel) { return excluded.contains(rel); },
+         [&](const QString &rel, qint64) { visit(rel); });
+}
+
 QJsonObject loadCatalogue(const QString &path)
 {
     QFile file(path);
@@ -187,9 +199,18 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
     const auto addTree = [&](Item item, const std::function<bool(const QString &)> &skip) {
         item.travel = QStringLiteral("copy");
         item.changed = true;
-        walk(home, item.tree, skip, [&](const QString &rel, qint64 size) {
-            if (claimed.contains(rel))
-                return;  // a catalogue item has it: a secret in an unknown app's folder stays a secret
+        // What the walk leaves out is kept, so the writer can replay it exactly.
+        const auto skipAndNote = [&](const QString &rel) {
+            if (!skip(rel))
+                return false;
+            item.excluded << rel;
+            return true;
+        };
+        walk(home, item.tree, skipAndNote, [&](const QString &rel, qint64 size) {
+            if (claimed.contains(rel)) {
+                item.excluded << rel;  // a catalogue item has it: a secret in an unknown app's folder stays a secret
+                return;
+            }
             item.size += size;
             ++item.files;
         });

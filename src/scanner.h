@@ -6,6 +6,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 // Finds what this home holds, sorted into the catalogue's items (design §6.1).
 // Read-only: it never changes a file, and never follows a symlink.
 namespace Scanner {
@@ -24,6 +26,7 @@ struct Item {
     int files = 0;
     QStringList paths;  // the files, relative to home, for catalogue items
     QString tree;       // or one whole subtree, for personal and Other items
+    QStringList excluded;  // paths in the tree left out, each with everything below
 };
 
 QJsonObject loadCatalogue(const QString &path = QStringLiteral(":/catalogue.json"));
@@ -35,6 +38,10 @@ QRegularExpression globRegex(const QString &glob);
 // omarchyConfig is $OMARCHY_PATH/config, the defaults .config files are
 // compared with; items that hold nothing are left out.
 QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QString &omarchyConfig);
+
+// Every file of an item, as the scan counted it; a tree is walked again, so
+// files that appeared since are included and ones that vanished are not.
+void forEachFile(const QString &home, const Item &item, const std::function<void(const QString &)> &visit);
 
 constexpr qint64 LargeSize = 1024LL * 1024 * 1024;
 

@@ -1,4 +1,8 @@
+#include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
+#include <QProcess>
+#include <QRandomGenerator>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -14,8 +18,12 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "backend.h"
 #include "diagnosticlog.h"
+#include "packagewriter.h"
 #include "pathsafety.h"
 #include "scanner.h"
 #include "systemfacts.h"
@@ -39,6 +47,93 @@ const Scanner::Item *find(const QList<Scanner::Item> &items, const QString &id) 
         if (item.id == id)
             return &item;
     return nullptr;
+}
+
+// A tree as path → what a restore must reproduce: a file's mode, time and
+// content, or a link's target as written.
+QMap<QString, QString> snapshot(const QString &root) {
+    QMap<QString, QString> out;
+    QDirIterator it(root, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const QString rel = QDir(root).relativeFilePath(path);
+        struct stat st {};
+        if (::lstat(QFile::encodeName(path).constData(), &st) != 0) {
+            out[rel] = "missing";
+        } else if (S_ISLNK(st.st_mode)) {
+            char target[4096];
+            const ssize_t n = ::readlink(QFile::encodeName(path).constData(), target, sizeof target);
+            out[rel] = "link:" + QFile::decodeName(QByteArray(target, qsizetype(qMax<ssize_t>(n, 0))));
+        } else if (S_ISREG(st.st_mode)) {
+            QFile file(path);
+            const QByteArray hash = file.open(QIODevice::ReadOnly)
+                ? QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256).toHex() : QByteArray("unreadable");
+            out[rel] = QString("file:%1:%2:%3").arg(st.st_mode & 07777, 0, 8).arg(st.st_mtim.tv_sec).arg(QString::fromLatin1(hash));
+        }
+    }
+    return out;
+}
+
+// A home with odd names, an empty file, a link, a script, many small files and
+// one file bigger than the test's parts.
+QList<Scanner::Item> makePackHome(const QString &home) {
+    put(home, "Docs/letter.txt", "dear");
+    put(home, "Docs/odd names/tab\tand ünïcode ✓.txt", "odd");
+    put(home, "Docs/empty", "");
+    put(home, "Docs/run.sh", "#!/bin/sh\n");
+    QFile::setPermissions(home + "/Docs/run.sh", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner
+                          | QFile::ReadGroup | QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther);
+    QByteArray big(700 * 1024, Qt::Uninitialized);
+    QRandomGenerator(7).fillRange(reinterpret_cast<quint32 *>(big.data()), big.size() / 4);
+    put(home, "Docs/big video.mp4", big);
+    for (int i = 0; i < 40; ++i)
+        put(home, QString("Docs/notes/n%1.md").arg(i), QByteArray(5000, char('a' + i % 26)));
+    QFile::link("letter.txt", home + "/Docs/link to letter");
+    put(home, ".config/app/settings.conf", "x=1\n");
+
+    Scanner::Item docs;
+    docs.id = "personal:Docs";
+    docs.group = "personal";
+    docs.travel = "copy";
+    docs.tree = "Docs";
+    Scanner::Item settings;
+    settings.id = "apps.app";
+    settings.group = "apps";
+    settings.travel = "copy";
+    settings.paths = {".config/app/settings.conf"};
+    return {docs, settings};
+}
+
+PackageWriter::Options packOptions(const QString &home, const QString &folder) {
+    PackageWriter::Options options;
+    options.home = home;
+    options.folder = folder;
+    options.name = "test-2026-12-12";
+    options.partSize = 256 * 1024;
+    options.header = {{"hostname", "test"}};
+    options.report = {{"packages.txt", "steam\n"}};
+    return options;
+}
+
+// Runs the README's own commands, as someone recovering by hand would.
+bool recoverByHand(const QString &folder, const QString &name) {
+    QStringList commands;
+    for (const QString &line : PackageWriter::readme(name).split('\n'))
+        if (line.startsWith("    ") && !line.contains("manifest.json"))
+            commands << line.mid(4);
+    QProcess bash;
+    bash.setWorkingDirectory(folder);
+    bash.setProcessChannelMode(QProcess::ForwardedChannels);
+    bash.start("bash", {"-euo", "pipefail", "-c", commands.join('\n')});
+    return bash.waitForFinished(60000) && bash.exitStatus() == QProcess::NormalExit && bash.exitCode() == 0;
+}
+
+QByteArray shell(const QString &folder, const QString &command) {
+    QProcess bash;
+    bash.setWorkingDirectory(folder);
+    bash.start("bash", {"-euo", "pipefail", "-c", command});
+    bash.waitForFinished(60000);
+    return bash.readAllStandardOutput();
 }
 
 int lines(const QString &path) {
@@ -424,6 +519,117 @@ private slots:
         QVERIFY2(report.contains("## Said\n$ echo hello\nhello\n"), qPrintable(report));
         QVERIFY2(report.contains("(omamove-no-such-tool is not installed)"), qPrintable(report));
         QVERIFY2(report.contains("## Failed\n$ false\n(could not be read)"), qPrintable(report));
+    }
+
+    void packsAndRecoversByHand() {
+        QTemporaryDir dir;
+        const QString home = dir.filePath("home"), out = dir.filePath("out");
+        QList<Scanner::Item> items = makePackHome(home);
+        if (::geteuid() != 0) {  // root reads anything, so the unreadable case needs a user
+            put(home, ".locked", "no");
+            QFile::setPermissions(home + "/.locked", {});
+            Scanner::Item locked;
+            locked.id = "other:.locked";
+            locked.paths = {".locked"};
+            items << locked;
+        }
+        const QMap<QString, QString> before = snapshot(home);
+
+        PackageWriter::Options options = packOptions(home, out);
+        qint64 lastDone = -1, lastTotal = 0;
+        options.progress = [&](qint64 done, qint64 total) {
+            if (done < lastDone)
+                lastDone = -2;
+            else if (lastDone != -2)
+                lastDone = done;
+            lastTotal = total;
+            return true;
+        };
+        const PackageWriter::Result result = PackageWriter::pack(items, options);
+        QVERIFY2(result.status == PackageWriter::Result::Done, qPrintable(result.error));
+        QVERIFY(lastDone >= 0);
+        QVERIFY(lastTotal > 700 * 1024);
+        QCOMPARE(result.skipped, ::geteuid() != 0 ? QStringList{".locked"} : QStringList{});
+        QVERIFY(result.changed.isEmpty());
+        QVERIFY(result.parts >= 4);  // the big file alone takes three
+
+        // Parts stay near their size; the checkpoint is gone once the index is there.
+        const QStringList parts = QDir(out).entryList({"test-2026-12-12.omamove.[0-9][0-9][0-9]"}, QDir::Files, QDir::Name);
+        QCOMPARE(parts.size(), result.parts);
+        for (const QString &part : parts)
+            QVERIFY2(QFileInfo(out + '/' + part).size() < options.partSize * 21 / 20, qPrintable(part));
+        QCOMPARE(QDir(out).entryList(QDir::Files | QDir::Hidden).size(), parts.size() + 2);  // + index + README
+
+        QVERIFY(recoverByHand(out, options.name));
+        QMap<QString, QString> expected = before;
+        expected.remove(".locked");
+        QCOMPARE(snapshot(out + "/restored/files"), expected);
+        QCOMPARE(snapshot(home), before);  // packing changed nothing at home
+
+        const QByteArray json = shell(out, "zstd -dc test-2026-12-12.omamove | tar -xO manifest.json");
+        QVERIFY2(json.startsWith("{\"formatVersion\":1,"), json.left(40).constData());
+        const QJsonObject manifest = QJsonDocument::fromJson(json).object();
+        QCOMPARE(manifest.value("hostname").toString(), QString("test"));
+        QCOMPARE(manifest.value("parts").toArray().size(), result.parts);
+        QCOMPARE(manifest.value("members").toArray().size(), expected.size() + 2);  // the big file is three members
+        QCOMPARE(shell(out, "zstd -dc test-2026-12-12.omamove | tar -xO report/packages.txt"), QByteArray("steam\n"));
+    }
+
+    void resumesAfterEachInterruption() {
+        QTemporaryDir dir;
+        const QString home = dir.filePath("home");
+        const QList<Scanner::Item> items = makePackHome(home);
+        const QMap<QString, QString> before = snapshot(home);
+        for (const qint64 stop : {qint64(1), qint64(100 * 1024), qint64(500 * 1024), qint64(850 * 1024)}) {
+            const QString out = dir.filePath(QString("out-%1").arg(stop));
+            PackageWriter::Options options = packOptions(home, out);
+            options.progress = [&](qint64 done, qint64) { return done < stop; };
+            const PackageWriter::Result stopped = PackageWriter::pack(items, options);
+            QVERIFY2(stopped.status == PackageWriter::Result::Cancelled, qPrintable(QString::number(stop)));
+            QCOMPARE(PackageWriter::unfinished(out, options.name), QStringList({"personal:Docs", "apps.app"}));
+            QVERIFY(!QFileInfo::exists(out + "/test-2026-12-12.omamove"));
+
+            options.progress = {};
+            const PackageWriter::Result resumed = PackageWriter::pack({}, options);  // carries on with what it started
+            QVERIFY2(resumed.status == PackageWriter::Result::Done, qPrintable(resumed.error));
+            QVERIFY(PackageWriter::unfinished(out, options.name).isEmpty());
+            QVERIFY(recoverByHand(out, options.name));
+            QCOMPARE(snapshot(out + "/restored/files"), before);
+        }
+    }
+
+    void refusesAPartThatChangedBeforeResuming() {
+        QTemporaryDir dir;
+        const QString home = dir.filePath("home"), out = dir.filePath("out");
+        const QList<Scanner::Item> items = makePackHome(home);
+        PackageWriter::Options options = packOptions(home, out);
+        options.progress = [](qint64 done, qint64) { return done < 600 * 1024; };
+        QCOMPARE(PackageWriter::pack(items, options).status, PackageWriter::Result::Cancelled);
+        QFile part(out + "/test-2026-12-12.omamove.001");
+        QVERIFY(part.open(QIODevice::Append));
+        part.write("x");
+        part.close();
+
+        options.progress = {};
+        const PackageWriter::Result result = PackageWriter::pack(items, options);
+        QCOMPARE(result.status, PackageWriter::Result::Failed);
+        QVERIFY2(result.error.contains("Part 1"), qPrintable(result.error));
+
+        PackageWriter::discard(out, options.name);
+        QVERIFY(QDir(out).entryList(QDir::Files | QDir::Hidden).isEmpty());
+        QCOMPARE(PackageWriter::pack(items, options).status, PackageWriter::Result::Done);
+        const PackageWriter::Result again = PackageWriter::pack(items, options);
+        QCOMPARE(again.status, PackageWriter::Result::Failed);
+        QVERIFY2(again.error.contains("already"), qPrintable(again.error));
+    }
+
+    void measuresTheDestination() {
+        QTemporaryDir dir;
+        QVERIFY(PackageWriter::measureWriteSpeed(dir.path()) > 0);
+        QVERIFY(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden).isEmpty());
+        QVERIFY(PackageWriter::hasRoomFor(dir.path(), 1));
+        QVERIFY(!PackageWriter::hasRoomFor(dir.path(), qint64(1) << 60));
+        QCOMPARE(PackageWriter::measureWriteSpeed(dir.filePath("missing")), 0.0);
     }
 
     void diagnosticLogIsPrivate() {

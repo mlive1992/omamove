@@ -1,14 +1,19 @@
 {
   "%Ln presses": {"one": "%Ln press", "other": "%Ln presses"},
+  "A package named %1 is already in this folder.": "A package named %1 is already in this folder.",
   "Choose": "Choose",
   "Choose Where to Save the Package": "Choose Where to Save the Package",
   "Could not listen for the portal file picker response.": "Could not listen for the portal file picker response.",
+  "Could not write to %1.": "Could not write to %1.",
   "Count": "Count",
   "Count one more": "Count one more",
   "Open": "Open",
   "Open Omamove Package": "Open Omamove Package",
+  "Part %1 did not read back correctly. The drive may be failing.": "Part %1 did not read back correctly. The drive may be failing.",
+  "Part %1 has changed since it was written. Start the package again.": "Part %1 has changed since it was written. Start the package again.",
   "Quit": "Quit",
   "Show or hide the shortcuts": "Show or hide the shortcuts",
   "The portal file picker failed: %1": "The portal file picker failed: %1",
+  "The unfinished package's checkpoint can't be read. Start the package again.": "The unfinished package's checkpoint can't be read. Start the package again.",
   "The XDG desktop portal file chooser is not available.": "The XDG desktop portal file chooser is not available."
 }
