@@ -1,0 +1,14 @@
+{
+  "%Ln presses": {"one": "%Ln tryk", "other": "%Ln tryk"},
+  "Choose": "Vælg",
+  "Choose Where to Save the Package": "Vælg hvor pakken skal gemmes",
+  "Could not listen for the portal file picker response.": "Kunne ikke lytte efter svar fra portalens filvælger.",
+  "Count": "Tæl",
+  "Count one more": "Tæl en mere",
+  "Open": "Åbn",
+  "Open Omamove Package": "Åbn Omamove-pakke",
+  "Quit": "Afslut",
+  "Show or hide the shortcuts": "Vis eller skjul genvejene",
+  "The portal file picker failed: %1": "Portalens filvælger fejlede: %1",
+  "The XDG desktop portal file chooser is not available.": "XDG-skrivebordsportalens filvælger er ikke tilgængelig."
+}
