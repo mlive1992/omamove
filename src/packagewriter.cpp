@@ -1,5 +1,7 @@
 #include "packagewriter.h"
 
+#include "pathrewrite.h"
+
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -386,12 +388,17 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         qint64 used = 0;
         State next = state;  // what the checkpoint says once this part is safe
         const auto record = [&](const Planned &planned, const QString &name, const Stat &st, const QByteArray &sha256,
-                                qint64 size, qint64 piece, qint64 pieces, const QString &target) {
+                                qint64 size, qint64 piece, qint64 pieces, const QString &target,
+                                const QByteArray *data = nullptr) {
             QJsonObject member{{"name", name}, {"path", planned.path}, {"item", planned.item}, {"part", number},
                                {"size", size}, {"mode", st.mode}, {"mtime", st.mtime}, {"mtimeNs", st.mtimeNs},
                                {"sha256", QString::fromLatin1(sha256)}};
             if (!target.isNull())
                 member.insert("target", target);
+            // Which files name the home folder, so a restore under another path
+            // can show and rewrite them (§7.4); streamed files are too big to check.
+            if (data && PathRewrite::mentions(*data, options.home))
+                member.insert("homePath", data->contains('\0') ? "binary" : "text");
             if (pieces > 0) {
                 member.insert("piece", piece);
                 member.insert("pieces", pieces);
@@ -450,7 +457,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
                         if (!writeHeader(a.get(), name, st, data.size()) || !writeData(a.get(), data.constData(), data.size()))
                             return fail(writeError);
                         record(planned, name, st, QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex(),
-                               data.size(), 0, 0, {});
+                               data.size(), 0, 0, {}, &data);
                         used += cost;
                     }
                     next.done += planned.size;

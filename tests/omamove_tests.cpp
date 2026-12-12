@@ -25,6 +25,9 @@
 #include "diagnosticlog.h"
 #include "packagewriter.h"
 #include "packmodel.h"
+#include "packagereader.h"
+#include "pathrewrite.h"
+#include "restore.h"
 #include "pathsafety.h"
 #include "scanner.h"
 #include "systemfacts.h"
@@ -36,6 +39,11 @@ namespace {
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+QByteArray readFile(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
 }
 
 // Writes a file under root, making its folders.
@@ -114,6 +122,59 @@ PackageWriter::Options packOptions(const QString &home, const QString &folder) {
     options.header = {{"hostname", "test"}};
     options.report = {{"packages.txt", "steam\n"}};
     return options;
+}
+
+// Every folder below root, which snapshot() leaves out.
+QStringList folders(const QString &root) {
+    QStringList out;
+    QDirIterator it(root, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (it.hasNext())
+        out << QDir(root).relativeFilePath(it.next());
+    out.sort();
+    return out;
+}
+
+// An old home under one name, packed: personal files, settings that name the
+// home, an agent folder named after it, links, and a file bigger than a part.
+QString packOldHome(const QString &dir, QStringList *ids) {
+    const QString old = dir + "/home/alex", out = dir + "/package";
+    QList<Scanner::Item> items = makePackHome(old);
+    put(old, "Docs/where.txt", (old + "/Docs is where I keep things\n").toUtf8());
+    put(old, ".config/app/settings.conf", ("path=" + old + "/.local/bin\nother=" + old + "2/x\n").toUtf8());
+    put(old, ".config/app/keep.conf", "mine\n");
+    put(old, ".config/app/icon.bin", QByteArray("\0\1", 2) + old.toUtf8());
+    QFile::link("settings.conf", old + "/.config/app/current");
+    QFile::link("/etc/hostname", old + "/Docs/outside");
+    QString dashed = old;
+    dashed.replace('/', '-');
+    put(old, ".claude/projects/" + dashed + "-Projects-site/s.jsonl", ("{\"cwd\":\"" + old + "/Projects/site\"}\n").toUtf8());
+    items[1].paths << ".config/app/keep.conf" << ".config/app/icon.bin" << ".config/app/current";
+    Scanner::Item agent;
+    agent.id = "agents.claude";
+    agent.group = "agents";
+    agent.travel = "copy";
+    agent.tree = ".claude";
+    items << agent;
+    PackageWriter::Options options = packOptions(old, out);
+    options.header.insert("home", old);
+    if (PackageWriter::pack(items, options).status != PackageWriter::Result::Done)
+        return {};
+    *ids = {"personal:Docs", "apps.app", "agents.claude"};
+    return out + "/test-2026-12-12.omamove";
+}
+
+// A fresh home under another name: Omarchy's own copy of one setting, and a
+// file of the user's that the package also has.
+QString freshHome(const QString &dir, Restore::Options *options) {
+    const QString home = dir + "/home/anna";
+    put(home, ".config/app/settings.conf", "omarchy default\n");
+    put(home, ".config/app/keep.conf", "already here\n");
+    put(dir, "omarchy/config/app/settings.conf", "omarchy default\n");
+    QDir().mkpath(home + "/Work/tries");
+    options->home = home;
+    options->journal = dir + "/journal";
+    options->omarchyConfig = dir + "/omarchy/config";
+    return home;
 }
 
 // Runs the README's own commands, as someone recovering by hand would.
@@ -780,6 +841,202 @@ private slots:
         QVERIFY(PackageWriter::hasRoomFor(dir.path(), 1));
         QVERIFY(!PackageWriter::hasRoomFor(dir.path(), qint64(1) << 60));
         QCOMPARE(PackageWriter::measureWriteSpeed(dir.filePath("missing")), 0.0);
+    }
+
+    void pathRewriteKeepsLongerNames() {
+        QVERIFY(PathRewrite::mentions("x=/home/alex/a", "/home/alex"));
+        QVERIFY(PathRewrite::mentions("/home/alex", "/home/alex"));
+        QVERIFY(!PathRewrite::mentions("/home/alex2/a /home/alex.old", "/home/alex"));
+        QCOMPARE(PathRewrite::rewrite("\"/home/alex\" /home/alex/a /home/alex2", "/home/alex", "/home/anna"),
+                 QByteArray("\"/home/anna\" /home/anna/a /home/alex2"));
+        QCOMPARE(PathRewrite::renamePath(".claude/projects/-home-alex-site/a", "/home/alex", "/home/anna"),
+                 QString(".claude/projects/-home-anna-site/a"));
+        QCOMPARE(PathRewrite::renamePath(".claude/projects/-home-alexz/a", "/home/alex", "/home/anna"),
+                 QString(".claude/projects/-home-alexz/a"));
+    }
+
+    void versionRuleIsAny4From46() {
+        using PackageReader::VersionFit;
+        QCOMPARE(PackageReader::versionFit("4.6.1", "4.6.1"), VersionFit::Fits);
+        QCOMPARE(PackageReader::versionFit("4.6.1", "4.9"), VersionFit::Fits);
+        QCOMPARE(PackageReader::versionFit("4.8", "4.6.2"), VersionFit::OlderHere);
+        QCOMPARE(PackageReader::versionFit("4.5", "4.6"), VersionFit::Refused);
+        QCOMPARE(PackageReader::versionFit("4.6", "5.0"), VersionFit::Refused);
+        QCOMPARE(PackageReader::versionFit("", "4.6"), VersionFit::Refused);
+    }
+
+    void readerFindsMissingAndDamagedParts() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const QString index = packOldHome(dir.path(), &ids);
+        QVERIFY(!index.isEmpty());
+        PackageReader::Package package = PackageReader::open(index);
+        QVERIFY2(package.ok(), qPrintable(package.error));
+        QCOMPARE(package.report.value(0), qMakePair(QString("packages.txt"), QByteArray("steam\n")));
+        QCOMPARE(PackageReader::verify(package), QString());
+
+        // A flipped byte keeps the size, so only the read-back finds it.
+        QFile part(index + ".002");
+        QVERIFY(part.open(QIODevice::ReadWrite));
+        part.seek(1000);
+        const char byte = part.read(1)[0];
+        part.seek(1000);
+        part.write(QByteArray(1, char(~byte)));
+        part.close();
+        QCOMPARE(PackageReader::verify(package), QString("Part 2 is incomplete or damaged."));
+
+        QFile::remove(index + ".001");
+        QCOMPARE(PackageReader::open(index).error,
+                 QString("Part 1 is missing. Put every part in the folder with test-2026-12-12.omamove."));
+        QVERIFY(!PackageReader::open(dir.filePath("nothing.omamove")).ok());
+    }
+
+    void restoresUnderAnotherNameAndUndoes() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const QString index = packOldHome(dir.path(), &ids);
+        const PackageReader::Package package = PackageReader::open(index);
+        QVERIFY2(package.ok(), qPrintable(package.error));
+        Restore::Options options;
+        const QString home = freshHome(dir.path(), &options), old = dir.filePath("home/alex");
+        options.items = ids;
+        const QMap<QString, QString> before = snapshot(home);
+        const QStringList foldersBefore = folders(home);
+        QString oldDashed = old, newDashed = home;
+        oldDashed.replace('/', '-');
+        newDashed.replace('/', '-');
+
+        // The preview names the rewritten files and renamed folders; personal files stay as they are.
+        const Restore::Preview preview = Restore::preview(package, ids, home);
+        QCOMPARE(QSet<QString>(preview.rewritten.begin(), preview.rewritten.end()),
+                 QSet<QString>({".config/app/settings.conf", ".claude/projects/" + newDashed + "-Projects-site/s.jsonl"}));
+        QCOMPARE(preview.renamed, (QList<QPair<QString, QString>>{
+                                      {".claude/projects/" + oldDashed + "-Projects-site", ".claude/projects/" + newDashed + "-Projects-site"}}));
+        QCOMPARE(preview.notRewritten, QStringList({".config/app/icon.bin"}));
+
+        const Restore::Result result = Restore::restore(package, options);
+        QVERIFY2(result.status == Restore::Result::Done, qPrintable(result.error));
+        QStringList skipped;
+        for (const Restore::Skip &skip : result.skipped)
+            skipped << skip.path + ": " + skip.reason;
+        QCOMPARE(skipped, QStringList({"Docs/outside: It is a link that leads outside the home folder.",
+                                       ".config/app/keep.conf: Something was already there, so it was kept."}));
+
+        // What the preview said is what happened: exactly those files now name the new home.
+        const QMap<QString, QString> after = snapshot(home);
+        QSet<QString> naming;
+        for (auto it = after.begin(); it != after.end(); ++it) {
+            QFile file(home + '/' + it.key());
+            if (it.value().startsWith("file:") && !it.key().startsWith("Docs/") && file.open(QIODevice::ReadOnly)
+                && PathRewrite::mentions(file.readAll(), home))
+                naming.insert(it.key());
+        }
+        QCOMPARE(naming, QSet<QString>(preview.rewritten.begin(), preview.rewritten.end()));
+        QCOMPARE(readFile(home + "/.config/app/settings.conf"),
+                 ("path=" + home + "/.local/bin\nother=" + old + "2/x\n").toUtf8());
+        QCOMPARE(readFile(home + "/Docs/where.txt"), (old + "/Docs is where I keep things\n").toUtf8());
+        QCOMPARE(readFile(home + "/.config/app/keep.conf"), QByteArray("already here\n"));
+        QCOMPARE(QFile::symLinkTarget(home + "/.config/app/current"), home + "/.config/app/settings.conf");
+
+        // Personal files arrive byte for byte, with their times and permissions.
+        const QMap<QString, QString> source = snapshot(old + "/Docs");
+        for (auto it = source.begin(); it != source.end(); ++it)
+            if (it.key() != "outside")
+                QCOMPARE(after.value("Docs/" + it.key()), it.value());
+
+        // Undo puts the home back as it was, folders and all, and clears up after itself.
+        const Restore::UndoResult undone = Restore::undo(options.journal, home);
+        QVERIFY2(undone.kept.isEmpty(), qPrintable(undone.kept.join('\n')));
+        QCOMPARE(undone.putBack, 1);
+        QCOMPARE(snapshot(home), before);
+        QCOMPARE(folders(home), foldersBefore);
+        QVERIFY(!QFileInfo::exists(options.journal));
+    }
+
+    void undoLeavesWhatChangedAfterwards() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const PackageReader::Package package = PackageReader::open(packOldHome(dir.path(), &ids));
+        Restore::Options options;
+        const QString home = freshHome(dir.path(), &options);
+        options.items = ids;
+        QVERIFY(Restore::restore(package, options).status == Restore::Result::Done);
+        write(home + "/Docs/letter.txt", "edited after");
+        put(home, "Docs/notes/new.md", "made after");
+
+        const Restore::UndoResult undone = Restore::undo(options.journal, home);
+        QCOMPARE(undone.kept, QStringList({"Docs/letter.txt"}));
+        QCOMPARE(readFile(home + "/Docs/letter.txt"), QByteArray("edited after"));
+        QCOMPARE(readFile(home + "/Docs/notes/new.md"), QByteArray("made after"));
+        QVERIFY(!QFileInfo::exists(home + "/Docs/notes/n1.md"));
+        QVERIFY(!QFileInfo::exists(home + "/Docs/run.sh"));
+
+        // Undoing again only looks at what was kept, and keeps it still.
+        QCOMPARE(Restore::undo(options.journal, home).kept, QStringList({"Docs/letter.txt"}));
+        QCOMPARE(readFile(home + "/.config/app/settings.conf"), QByteArray("omarchy default\n"));
+    }
+
+    void restoreCarriesOnAfterStopping() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const PackageReader::Package package = PackageReader::open(packOldHome(dir.path(), &ids));
+        Restore::Options options;
+        const QString home = freshHome(dir.path(), &options);
+        options.items = ids;
+        const QMap<QString, QString> before = snapshot(home);
+        // Stopped partway through the big file, which is in pieces across parts.
+        options.progress = [](qint64 done, qint64) { return done < 400 * 1024; };
+        QCOMPARE(Restore::restore(package, options).status, Restore::Result::Cancelled);
+        QVERIFY(!QFileInfo::exists(home + "/Docs/big video.mp4"));
+        options.progress = {};
+        const Restore::Result result = Restore::restore(package, options);
+        QVERIFY2(result.status == Restore::Result::Done, qPrintable(result.error));
+        QCOMPARE(snapshot(home).value("Docs/big video.mp4"), snapshot(dir.filePath("home/alex")).value("Docs/big video.mp4"));
+        QVERIFY(Restore::undo(options.journal, home).kept.isEmpty());
+        QCOMPARE(snapshot(home), before);
+    }
+
+    void refusesAHostilePackage() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const QString index = packOldHome(dir.path(), &ids);
+        // The same package, with one member renamed to climb out of the home folder.
+        const QString work = dir.filePath("edit");
+        QDir().mkpath(work);
+        shell(work, "zstd -dc '" + index + "' | tar -x");
+        QJsonObject manifest = QJsonDocument::fromJson(readFile(work + "/manifest.json")).object();
+        QJsonArray members = manifest.value("members").toArray();
+        QJsonObject member = members[0].toObject();
+        member.insert("path", "../escaped");
+        member.insert("name", "files/../escaped");
+        members[0] = member;
+        manifest.insert("members", members);
+        write(work + "/manifest.json", QJsonDocument(manifest).toJson());
+        shell(work, "tar -c manifest.json report | zstd -q -f -o '" + index + "'");
+
+        const PackageReader::Package package = PackageReader::open(index);
+        QVERIFY2(package.ok(), qPrintable(package.error));
+        Restore::Options options;
+        const QString home = freshHome(dir.path(), &options);
+        options.items = ids;
+        const QMap<QString, QString> before = snapshot(dir.filePath("home"));
+        const Restore::Result result = Restore::restore(package, options);
+        QCOMPARE(result.status, Restore::Result::Failed);
+        QVERIFY2(result.error.endsWith("../escaped"), qPrintable(result.error));
+        QCOMPARE(snapshot(dir.filePath("home")), before);
+    }
+
+    void usedSignsSpotAHomeInUse() {
+        QTemporaryDir dir;
+        QDir().mkpath(dir.filePath("Work/tries"));
+        QDir().mkpath(dir.filePath("Documents"));
+        QCOMPARE(Restore::usedSigns(dir.path(), {"omamove", "age"}), QStringList());
+        put(dir.path(), "Documents/cv.pdf", "x");
+        put(dir.path(), ".claude/projects/p/s.jsonl", "{}");
+        put(dir.path(), ".config/chromium/Default/History", QByteArray(2 << 20, 'h'));
+        QCOMPARE(Restore::usedSigns(dir.path(), {"steam"}),
+                 QStringList({"Files in ~/Documents", "Claude Code history", "Browser data in ~/.config/chromium",
+                              "1 packages installed beyond Omarchy's own"}));
     }
 
     void diagnosticLogIsPrivate() {

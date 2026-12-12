@@ -1,0 +1,166 @@
+#include "packagereader.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSet>
+#include <QVersionNumber>
+
+#include <archive.h>
+#include <archive_entry.h>
+
+#include <memory>
+
+namespace {
+
+const auto tr = [](const char *text) { return QCoreApplication::translate("PackageReader", text); };
+using ArchivePtr = std::unique_ptr<struct archive, int (*)(struct archive *)>;
+
+ArchivePtr openArchive(const QString &path)
+{
+    ArchivePtr a(archive_read_new(), archive_read_free);
+    archive_read_support_filter_zstd(a.get());
+    archive_read_support_format_tar(a.get());
+    if (archive_read_open_filename(a.get(), QFile::encodeName(path).constData(), 1 << 20) != ARCHIVE_OK)
+        a.reset();
+    return a;
+}
+
+}
+
+namespace PackageReader {
+
+Package open(const QString &path)
+{
+    Package package;
+    const QFileInfo info(path);
+    package.folder = info.absolutePath();
+    package.name = info.fileName().endsWith(QLatin1String(".omamove")) ? info.fileName().chopped(8) : info.fileName();
+
+    ArchivePtr a = openArchive(path);
+    struct archive_entry *entry = nullptr;
+    QByteArray manifest;
+    while (a && archive_read_next_header(a.get(), &entry) == ARCHIVE_OK) {
+        const QString name = QString::fromUtf8(archive_entry_pathname_utf8(entry));
+        QByteArray data(archive_entry_size(entry), Qt::Uninitialized);
+        if (archive_read_data(a.get(), data.data(), data.size()) != data.size())
+            break;
+        if (name == QLatin1String("manifest.json"))
+            manifest = data;
+        else if (name.startsWith(QLatin1String("report/")))
+            package.report << qMakePair(name.mid(7), data);
+    }
+    package.manifest = QJsonDocument::fromJson(manifest).object();
+    if (package.manifest.isEmpty()) {
+        package.error = tr("This isn't an Omamove package, or it is damaged.");
+        return package;
+    }
+    if (package.manifest.value("formatVersion").toInt() != 1) {
+        package.error = tr("This package was made by a newer Omamove. Update Omamove to open it.");
+        return package;
+    }
+    if (package.manifest.value("encrypted").toBool()) {
+        package.error = tr("This package is encrypted, and this version can't open encrypted packages yet.");
+        return package;
+    }
+    const QJsonArray parts = package.manifest.value("parts").toArray();
+    for (int i = 0; i < parts.size(); ++i) {
+        const QJsonObject part = parts[i].toObject();
+        const QFileInfo file(QDir(package.folder).filePath(part.value("file").toString()));
+        if (!file.isFile()) {
+            package.error = tr("Part %1 is missing. Put every part in the folder with %2.")
+                                .arg(i + 1).arg(info.fileName());
+            return package;
+        }
+        if (file.size() != part.value("size").toInteger()) {
+            package.error = tr("Part %1 is incomplete or damaged.").arg(i + 1);
+            return package;
+        }
+    }
+    return package;
+}
+
+QString verify(const Package &package, const std::function<bool(qint64, qint64)> &progress)
+{
+    const QJsonArray parts = package.manifest.value("parts").toArray();
+    qint64 total = 0, done = 0;
+    for (const QJsonValue &part : parts)
+        total += part.toObject().value("size").toInteger();
+    QByteArray buffer(4 << 20, Qt::Uninitialized);
+    for (int i = 0; i < parts.size(); ++i) {
+        const QJsonObject part = parts[i].toObject();
+        QFile file(QDir(package.folder).filePath(part.value("file").toString()));
+        if (!file.open(QIODevice::ReadOnly))
+            return tr("Part %1 is missing. Put every part in the folder with %2.").arg(i + 1).arg(package.name + ".omamove");
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        for (qint64 n; (n = file.read(buffer.data(), buffer.size())) > 0;) {
+            hash.addData(QByteArrayView(buffer.constData(), n));
+            done += n;
+            if (progress && !progress(done, total))
+                return {};
+        }
+        if (hash.result().toHex() != part.value("sha256").toString().toLatin1())
+            return tr("Part %1 is incomplete or damaged.").arg(i + 1);
+    }
+    return {};
+}
+
+VersionFit versionFit(const QString &packed, const QString &here)
+{
+    const QVersionNumber from = QVersionNumber::fromString(packed), to = QVersionNumber::fromString(here);
+    const QVersionNumber oldest(4, 6);
+    if (from.isNull() || to.isNull() || from.majorVersion() != 4 || to.majorVersion() != 4 || from < oldest || to < oldest)
+        return VersionFit::Refused;
+    return QVersionNumber::compare(to, from) < 0 ? VersionFit::OlderHere : VersionFit::Fits;
+}
+
+bool forEachMember(const Package &package, const std::function<bool(const QJsonObject &)> &wanted,
+                   const std::function<bool(const QJsonObject &, const Read &)> &visit, QString *error)
+{
+    // Only parts holding something wanted are opened, and only the index's own
+    // members are visited: anything else in a part is ignored.
+    QHash<QString, QJsonObject> members;
+    QSet<int> parts;
+    for (const QJsonValue &value : package.manifest.value("members").toArray()) {
+        const QJsonObject member = value.toObject();
+        if (wanted(member)) {
+            members.insert(member.value("name").toString(), member);
+            parts.insert(member.value("part").toInt());
+        }
+    }
+    const QJsonArray list = package.manifest.value("parts").toArray();
+    for (int number = 1; number <= list.size(); ++number) {
+        if (!parts.contains(number))
+            continue;
+        ArchivePtr a = openArchive(QDir(package.folder).filePath(list[number - 1].toObject().value("file").toString()));
+        if (!a) {
+            *error = tr("Part %1 is incomplete or damaged.").arg(number);
+            return false;
+        }
+        struct archive_entry *entry = nullptr;
+        int status;
+        while ((status = archive_read_next_header(a.get(), &entry)) == ARCHIVE_OK) {
+            const auto it = members.constFind(QString::fromUtf8(archive_entry_pathname_utf8(entry)));
+            if (it == members.constEnd() || it->value("part").toInt() != number)
+                continue;
+            const Read read = [&a](char *buffer, qint64 size) -> qint64 {
+                const la_ssize_t n = archive_read_data(a.get(), buffer, size_t(size));
+                return n < 0 ? -1 : n;
+            };
+            if (!visit(*it, read))
+                return false;
+        }
+        if (status != ARCHIVE_EOF) {
+            *error = tr("Part %1 is incomplete or damaged.").arg(number);
+            return false;
+        }
+    }
+    return true;
+}
+
+}
