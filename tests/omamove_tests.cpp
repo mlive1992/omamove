@@ -265,7 +265,8 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
         ssh.travel = "copy";
         ssh.tree = ".ssh";
         // A login keyring, a browser login (a secret outside the Secrets group) and default apps.
-        put(old, ".local/share/keyrings/Default_keyring.keyring", "old keyring\n");
+        // A keyring with a password of its own, by its file header.
+        put(old, ".local/share/keyrings/Default_keyring.keyring", QByteArray("GnomeKeyring\n\r\0\nold keyring\n", 28));
         Scanner::Item keyring;
         keyring.id = "secret.keyring";
         keyring.group = "secrets";
@@ -1854,10 +1855,12 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(againFinished(), 30000);
         QCOMPARE(readFile(home + "/.ssh/id_ed25519"), QByteArray("secret\n"));
         // The first login's own keyring and default apps give way to the package's.
-        QCOMPARE(readFile(home + "/.local/share/keyrings/Default_keyring.keyring"), QByteArray("old keyring\n"));
+        QCOMPARE(readFile(home + "/.local/share/keyrings/Default_keyring.keyring"), QByteArray("GnomeKeyring\n\r\0\nold keyring\n", 28));
         QCOMPARE(readFile(home + "/.config/mimeapps.list"), QByteArray("[Default Applications]\ntext/html=brave.desktop\n"));
         QCOMPARE(readFile(home + "/.config/chromium/Default/Login Data"), QByteArray("logins\n"));
-        QVERIFY(again.outcomes().value(RestoreSteps::Secrets).toMap().value("notes").toStringList().join(' ').contains("keyring"));
+        QCOMPARE(again.outcomes().value(RestoreSteps::Secrets).toMap().value("notes").toStringList(),
+                 QStringList({"Your login keyring takes over once you log out and back in.",
+                              "It has a password of its own: your old computer's login password, unless you changed it. Use that when asked to unlock it."}));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

@@ -298,8 +298,20 @@ void RestoreSteps::run()
             }
             Outcome o = restoreGroups({QStringLiteral("secrets"), QStringLiteral("agents"), QStringLiteral("browsers")},
                                       QStringLiteral("secrets"));
-            if (o.ok && m_items.contains(QStringLiteral("secret.keyring")))
-                o.notes << tr("Your login keyring is still locked with your old computer's password. The first app that needs it asks for that password once.");
+            if (o.ok && m_items.contains(QStringLiteral("secret.keyring"))) {
+                // The keyring service keeps the first login's keyring open until the session ends.
+                o.notes << tr("Your login keyring takes over once you log out and back in.");
+                // Omarchy's keyring has no password and is stored as plain text; one with a
+                // password of its own starts with this header and stays locked with it.
+                const QDir keyrings(m_config.home + QStringLiteral("/.local/share/keyrings"));
+                for (const QString &name : keyrings.entryList({QStringLiteral("*.keyring")}, QDir::Files)) {
+                    QFile file(keyrings.filePath(name));
+                    if (file.open(QIODevice::ReadOnly) && file.read(16) == QByteArray("GnomeKeyring\n\r\0\n", 16)) {
+                        o.notes << tr("It has a password of its own: your old computer's login password, unless you changed it. Use that when asked to unlock it.");
+                        break;
+                    }
+                }
+            }
             return o;
         }, done);
         break;
