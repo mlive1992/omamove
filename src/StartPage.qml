@@ -120,10 +120,21 @@ Item {
             onChosen: backend.scan()
         }
         Way {
+            objectName: "restoreWay"
             key: "R"
-            heading: qsTr("Restore from a package")
-            body: qsTr("Restoring isn't available in this version yet.")
-            enabled: false
+            heading: restore.canResume ? qsTr("Carry on with the restore") : qsTr("Restore from a package")
+            body: restore.canResume ? qsTr("Pick up the restore from %1 where it stopped.").arg(restore.resumeName)
+                : qsTr("Open a package made on your old computer and restore it onto this fresh install, one step at a time.")
+            enabled: backend.page === "start"
+            onChosen: restore.canResume ? restore.resume() : restore.open()
+        }
+        Label {
+            objectName: "openError"
+            Layout.fillWidth: true
+            visible: restore.openError !== ""
+            text: qsTr("That package couldn't be opened: %1").arg(restore.openError)
+            color: theme.colors.red
+            wrapMode: Text.Wrap
         }
     }
 }

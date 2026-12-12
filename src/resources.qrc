@@ -4,6 +4,7 @@
         <file alias="StartPage.qml">StartPage.qml</file>
         <file alias="ChoosePage.qml">ChoosePage.qml</file>
         <file alias="PackingPage.qml">PackingPage.qml</file>
+        <file alias="RestorePage.qml">RestorePage.qml</file>
         <file alias="SidePanel.qml">SidePanel.qml</file>
         <file alias="TagPill.qml">TagPill.qml</file>
         <file alias="TickBox.qml">TickBox.qml</file>

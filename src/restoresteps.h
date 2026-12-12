@@ -51,6 +51,11 @@ public:
     bool running() const { return m_running; }
     Outcome outcome(Step step) const { return m_outcomes.value(step); }
     PackageReader::Package package() const { return m_package; }
+    QStringList items() const { return m_items; }
+    // The user's ticks for the steps still to run.
+    void setItems(const QStringList &items);
+    // What the move to another home changes, found by the Check step.
+    Restore::Preview preview() const { return m_preview; }
 
     // Runs the current step; stepFinished follows.
     void run();
@@ -91,6 +96,7 @@ private:
     Step m_step = Check;
     bool m_running = false;
     QHash<int, Outcome> m_outcomes;
+    Restore::Preview m_preview;
     QFileSystemWatcher *m_watcher = nullptr;
     QList<QThread *> m_threads;
 };

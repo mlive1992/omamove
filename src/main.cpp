@@ -12,6 +12,7 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "restoreflow.h"
 #include "diagnosticlog.h"
 #include "portalfilepicker.h"
 #include "theme.h"
@@ -41,6 +42,7 @@ int main(int argc, char *argv[]) {
     Theme theme;
     PortalFilePicker picker;
     Backend backend(&picker);
+    RestoreFlow restore(&picker);
 
     // The interface uses the Omarchy font: `omarchy font set` points the
     // fontconfig monospace family at the chosen font, so asking for that family
@@ -61,6 +63,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("packModel", backend.model());
+    engine.rootContext()->setContextProperty("restore", &restore);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

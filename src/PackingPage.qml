@@ -130,7 +130,7 @@ Item {
                     }
                     Label {
                         anchors.centerIn: parent
-                        text: part.checked ? "✓" : (part.index + 1).toLocaleString(Qt.locale())
+                        text: part.checked ? "✓" : (part.index + 1).toLocaleString(Qt.locale(), 'f', 0)
                         color: part.checked ? theme.accentForeground : win.dim
                         font.pixelSize: part.checked ? win.headingSize : win.textSize
                         font.bold: part.checked

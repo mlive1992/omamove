@@ -73,13 +73,20 @@ ApplicationWindow {
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.quit() }
     Shortcut {
         sequences: ["P", "Space"]
-        enabled: backend.page === "start" && !win.typing
+        enabled: backend.page === "start" && !restore.active && !win.typing
         onActivated: backend.scan()
+    }
+    Shortcut {
+        sequence: "R"
+        enabled: backend.page === "start" && !restore.active && !win.typing
+        onActivated: restore.canResume ? restore.resume() : restore.open()
     }
     Shortcut {
         sequence: "Escape"
         enabled: !help.opened && !quitQuestion.opened
-        onActivated: backend.backToStart()
+        // A restore can be left only before anything is written.
+        onActivated: restore.active ? (restore.step === 0 && !restore.running && restore.close())
+                                    : backend.backToStart()
     }
     Shortcut {
         sequences: ["Ctrl+Return", "Ctrl+Enter"]
@@ -111,12 +118,14 @@ ApplicationWindow {
 
         StackLayout {
             anchors.fill: parent
-            currentIndex: backend.page === "choose" ? 1
+            currentIndex: restore.active ? 3
+                        : backend.page === "choose" ? 1
                         : ["packing", "packed", "stopped", "failed"].indexOf(backend.page) >= 0 ? 2 : 0
 
             StartPage {}
             ChoosePage {}
             PackingPage {}
+            RestorePage {}
         }
     }
 
@@ -145,7 +154,10 @@ ApplicationWindow {
             Repeater {
                 model: [
                     { keys: "P", action: qsTr("Pack this computer") },
+                    { keys: "R", action: qsTr("Restore from a package") },
+                    { keys: "Enter", action: qsTr("Run the restore step, or go on to the next") },
                     { keys: "Space", action: qsTr("Tick or untick the selected line") },
+                    { keys: "↑ ↓", action: qsTr("Move through the list") },
                     { keys: "← →", action: qsTr("Close or open a group") },
                     { keys: "C", action: qsTr("Show everything, or only what changed") },
                     { keys: "S", action: qsTr("Choose where to save the package") },
@@ -177,9 +189,16 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         title: qsTr("Stop packing and quit?")
+        contentWidth: win.textSize * 30
         Material.roundedScale: theme.radius
         // Material's own overlay lightens a dark window; dim it instead.
         Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
+        // Drawn like the shortcuts popup, in the theme's colors.
+        background: Rectangle {
+            color: theme.background
+            border.color: win.rule
+            radius: theme.radius
+        }
 
         Label {
             LayoutMirroring.enabled: win.rightToLeft

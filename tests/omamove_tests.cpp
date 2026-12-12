@@ -28,6 +28,7 @@
 #include "packagereader.h"
 #include "pathrewrite.h"
 #include "restore.h"
+#include "restoreflow.h"
 #include "restoresteps.h"
 #include "pathsafety.h"
 #include "scanner.h"
@@ -232,7 +233,18 @@ QString packForSteps(const QString &dir, QStringList *items) {
     icons.group = "reinstall";
     icons.travel = "copy";
     icons.paths = {".local/share/icons/hicolor/256x256/apps/HEY.png"};
-    packed << mine << icons;
+    put(old, ".config/hypr/monitors.lua", "monitor = 'DP-1'\n");
+    put(old, ".config/app/paths.conf", (old + "/Docs\n").toUtf8());
+    packed[1].paths << ".config/app/paths.conf";
+    Scanner::Item monitors;
+    monitors.id = "omarchy.monitors";
+    monitors.group = "omarchy";
+    monitors.app = "Hyprland";
+    monitors.label = "Monitors";
+    monitors.travel = "copy";
+    monitors.hardware = true;
+    monitors.paths = {".config/hypr/monitors.lua"};
+    packed << mine << icons << monitors;
     PackageWriter::Options options = packOptions(old, dir + "/package");
     options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}};
     options.report = {
@@ -1474,14 +1486,20 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
-    void windowLoadsAndAnswersTheKeyboard() {
-        // A temp language, theme and home, so the test never depends on the desktop's.
+    void restoreWindowWalksTheSteps() {
         QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        QVERIFY(!index.isEmpty());
+        const QString home = dir.filePath("home/anna");
+        QDir().mkpath(home);
+        const QString fake = fakeCommands(dir.path(), home);
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        put(dir.filePath("home"), "Documents/letter.txt", "dear");
-        Backend backend(nullptr, dir.filePath("home"), dir.filePath("omarchy"));
+        Backend backend(nullptr, home, dir.filePath("omarchy"));
+        RestoreFlow restore(nullptr, home, dir.filePath("omarchy"), dir.filePath("skel"));
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -1493,6 +1511,116 @@ private slots:
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("packModel", backend.model());
+        engine.rootContext()->setContextProperty("restore", &restore);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // Opening checks the package at once, and shows the move to another home.
+        restore.openPath(index);
+        QVERIFY(restore.active());
+        const auto finished = [&] { return restore.outcomes().value(restore.step()).toMap().value("finished").toBool(); };
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QCOMPARE(item(window->contentItem(), "stepHeading")->property("text").toString(), QString("Check the package"));
+        QTRY_VERIFY(item(window->contentItem(), "rewritePreview")->isVisible());
+        QCOMPARE(restore.preview().value("rewritten").toStringList(), QStringList({".config/app/paths.conf"}));
+
+        // Enter goes on, then takes the snapshot in the (fake) terminal.
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(restore.step(), int(RestoreSteps::Snapshot));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(restore.step(), int(RestoreSteps::Apps));
+
+        // The apps' checklist: Space unticks the first line, the repository packages.
+        QCOMPARE(restore.checklist().value(0).toMap().value("id").toString(), QString("reinstall.repo"));
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(!restore.checklist().value(0).toMap().value("ticked").toBool());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-add"));
+        QTest::keyClick(window, Qt::Key_Return);
+
+        QTest::keyClick(window, Qt::Key_Return);  // plugins and themes
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QTest::keyClick(window, Qt::Key_Return);
+
+        // Settings: the monitors were made for the old computer, so they start unticked.
+        QCOMPARE(restore.step(), int(RestoreSteps::Settings));
+        bool monitorsTicked = true;
+        for (const QVariant &row : restore.checklist())
+            if (row.toMap().value("id") == "omarchy.monitors")
+                monitorsTicked = row.toMap().value("ticked").toBool();
+        QVERIFY(!monitorsTicked);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QVERIFY(!QFileInfo::exists(home + "/.config/hypr/monitors.lua"));
+        QTest::keyClick(window, Qt::Key_Return);
+
+        QTest::keyClick(window, Qt::Key_Return);  // personal files
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QCOMPARE(readFile(home + "/Docs/letter.txt"), QByteArray("dear"));
+        QTest::keyClick(window, Qt::Key_Return);
+        // Secrets has nothing to choose, so it runs by itself.
+        QCOMPARE(restore.step(), int(RestoreSteps::Secrets));
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(restore.step(), int(RestoreSteps::Finish));
+        QCOMPARE(item(window->contentItem(), "stepHeading")->property("text").toString(), QString("Your new install is ready"));
+
+        // Undo asks first; Escape keeps everything.
+        auto *question = window->findChild<QObject *>("undoQuestion");
+        QMetaObject::invokeMethod(question, "open");
+        QTRY_VERIFY(question->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!question->property("visible").toBool());
+        QVERIFY(QFileInfo::exists(home + "/Docs/letter.txt"));
+        QMetaObject::invokeMethod(question, "accept");
+        QTRY_VERIFY_WITH_TIMEOUT(restore.undone().contains("putBack"), 30000);
+        QVERIFY(!QFileInfo::exists(home + "/Docs"));
+        QTest::keyClick(window, Qt::Key_Return);  // Done
+        QVERIFY(!restore.active());
+        QVERIFY(!restore.canResume());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+        qputenv("PATH", path);
+    }
+
+    void restoreFlowStopsOnAPackageItCantOpen() {
+        QTemporaryDir dir;
+        RestoreFlow restore(nullptr, dir.filePath("home"), dir.filePath("omarchy"), dir.filePath("skel"));
+        restore.openPath(dir.filePath("nothing.omamove"));
+        QVERIFY(!restore.active());
+        QVERIFY(!restore.openError().isEmpty());
+        QVERIFY(!restore.canResume());
+    }
+
+    void windowLoadsAndAnswersTheKeyboard() {
+        // A temp language, theme and home, so the test never depends on the desktop's.
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        put(dir.filePath("home"), "Documents/letter.txt", "dear");
+        Backend backend(nullptr, dir.filePath("home"), dir.filePath("omarchy"));
+        RestoreFlow restore(nullptr, dir.filePath("home"), dir.filePath("omarchy"), dir.filePath("skel"));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("packModel", backend.model());
+        engine.rootContext()->setContextProperty("restore", &restore);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());

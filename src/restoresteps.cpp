@@ -277,6 +277,14 @@ void RestoreSteps::run()
     }
 }
 
+void RestoreSteps::setItems(const QStringList &items)
+{
+    if (m_running)
+        return;
+    m_items = items;
+    save();
+}
+
 void RestoreSteps::next()
 {
     const Outcome current = m_outcomes.value(m_step);
@@ -338,9 +346,8 @@ RestoreSteps::Outcome RestoreSteps::check()
 
     const QString from = m_package.manifest.value("home").toString();
     if (!from.isEmpty() && from != m_config.home) {
-        const Restore::Preview preview = Restore::preview(m_package, m_items, m_config.home);
-        o.notes << tr("Your home folder was %1 and is now %2: %Ln settings files will be changed to match.", nullptr,
-                      int(preview.rewritten.size())).arg(from, m_config.home);
+        m_preview = Restore::preview(m_package, m_items, m_config.home);
+        o.notes << tr("Your home folder was %1 and is now %2.").arg(from, m_config.home);
     }
     o.ok = true;
     return o;
