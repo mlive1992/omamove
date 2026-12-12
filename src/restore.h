@@ -59,7 +59,12 @@ struct UndoResult {
 UndoResult undo(const QString &journal, const QString &home);
 
 // Signs that home is already in use (§5.3), translated; empty on a fresh install.
-// packagesBeyond lists packages installed beyond Omarchy's own.
-QStringList usedSigns(const QString &home, const QStringList &packagesBeyond);
+// packagesBeyond lists packages installed beyond Omarchy's own. In Omarchy
+// Sandbox, ~/Sandbox and the packages it sees from the computer running it
+// aren't signs of use.
+QStringList usedSigns(const QString &home, const QStringList &packagesBeyond, bool sandbox = false);
+// Whether this is an Omarchy Sandbox guest, which omarchy-sandbox marks with
+// sbuser= on the kernel command line.
+bool inSandbox(const QString &cmdline = QStringLiteral("/proc/cmdline"));
 
 }

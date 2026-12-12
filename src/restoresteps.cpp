@@ -358,7 +358,10 @@ RestoreSteps::Outcome RestoreSteps::check()
     // A fresh install only (§5.3), with no way round it.
     const QStringList beyond = SystemFacts::packagesBeyond(QString::fromUtf8(output(QStringLiteral("pacman"), {"-Qqe"})),
                                                            SystemFacts::omarchyPackages(m_config.omarchyPath));
-    o.failed = Restore::usedSigns(m_config.home, beyond);
+    const bool sandbox = Restore::inSandbox(m_config.cmdline);
+    if (sandbox)
+        o.notes << tr("This is an Omarchy Sandbox, so ~/Sandbox and the packages it shares from the computer running it aren't counted as signs of use.");
+    o.failed = Restore::usedSigns(m_config.home, beyond, sandbox);
     if (!o.failed.isEmpty()) {
         o.error = tr("This computer is already in use. Restoring is only for a fresh Omarchy install, so nothing was changed.");
         return o;

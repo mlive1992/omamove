@@ -273,6 +273,7 @@
   "There isn't enough free space there.": "There isn't enough free space there.",
   "There's no recovery. Without this password the package can't be opened, by you or anyone.": "There's no recovery. Without this password the package can't be opened, by you or anyone.",
   "This computer is already in use. Restoring is only for a fresh Omarchy install, so nothing was changed.": "This computer is already in use. Restoring is only for a fresh Omarchy install, so nothing was changed.",
+  "This is an Omarchy Sandbox, so ~/Sandbox and the packages it shares from the computer running it aren't counted as signs of use.": "This is an Omarchy Sandbox, so ~/Sandbox and the packages it shares from the computer running it aren't counted as signs of use.",
   "This isn't an Omamove package, or it is damaged.": "This isn't an Omamove package, or it is damaged.",
   "This package is encrypted": "This package is encrypted",
   "This package is encrypted. Its password opens it.": "This package is encrypted. Its password opens it.",

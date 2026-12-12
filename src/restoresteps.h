@@ -25,6 +25,7 @@ public:
         QString state;        // the session, scripts and journals: ~/.local/state/omamove/restore
         QString omarchyPath;  // $OMARCHY_PATH
         QString skel = QStringLiteral("/etc/skel");
+        QString cmdline = QStringLiteral("/proc/cmdline");  // tells Omarchy Sandbox apart
     };
 
     // How a step went, all of it translated.

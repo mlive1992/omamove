@@ -115,7 +115,8 @@ QList<WebApp> webApps(const QString &home)
             else if (inEntry && line.contains('=') && !keys.contains(line.section('=', 0, 0)))
                 keys.insert(line.section('=', 0, 0).trimmed(), line.section('=', 1).trimmed());
         }
-        const QStringList exec = keys.value("Exec").split(' ', Qt::SkipEmptyParts);
+        // Launchers may quote their arguments, as Omarchy's own Microsoft web apps do.
+        const QStringList exec = QProcess::splitCommand(keys.value("Exec"));
         if (exec.size() < 2 || exec.first() != launcher)
             continue;
         WebApp app{keys.value("Name"), exec.at(1), keys.value("Icon"), {}};

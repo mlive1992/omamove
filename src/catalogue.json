@@ -16,7 +16,8 @@
     "**/*.lock", "**/*.tmp", "**/*.tmp.*", "**/*.bak", "**/*.bak.*", "**/*.back", "**/*.backup",
     "**/Cache", "**/Code Cache", "**/GPUCache", "**/DawnCache", "**/DawnGraphiteCache", "**/DawnWebGPUCache",
     "**/GrShaderCache", "**/ShaderCache", "**/Crashpad", "**/Service Worker/CacheStorage", "**/cache2",
-    "**/SingletonLock", "**/SingletonSocket", "**/SingletonCookie", "**/lock", "**/.parentlock"
+    "**/SingletonLock", "**/SingletonSocket", "**/SingletonCookie", "**/lock", "**/.parentlock",
+    ".config/uwsm/env.d"
   ],
   "entries": [
     { "id": "secret.ssh", "group": "secrets", "label": "SSH keys", "travel": "secret", "include": [".ssh"] },

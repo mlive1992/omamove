@@ -718,6 +718,8 @@ private slots:
         QVERIFY(put(home, "Documents/letter.txt"));
         QVERIFY(put(home, "Projects/app/build/out.o"));
         QVERIFY(put(home, "todo.txt"));
+        QVERIFY(put(home, ".config/uwsm/default"));
+        QVERIFY(put(home, ".config/uwsm/env.d/10-gpu-renderer"));
         QVERIFY(QDir(home).mkpath("Videos"));
         QVERIFY(QFile::link("/nowhere", home + "/broken-link"));
 
@@ -728,6 +730,12 @@ private slots:
             out.sort();
             return out;
         };
+
+        // The session's graphics card setup names this machine's cards, and stops
+        // Hyprland starting anywhere else, so it's never packed; the rest of uwsm is.
+        QCOMPARE(paths("omarchy.state"), QStringList{".config/uwsm/default"});
+        for (const Scanner::Item &item : items)
+            QVERIFY2(!item.paths.contains(".config/uwsm/env.d/10-gpu-renderer"), qPrintable(item.id));
 
         // Secrets land in secret items, never in the ordinary ones beside them.
         QCOMPARE(paths("secret.ssh"), QStringList{".ssh/id_ed25519"});
@@ -801,9 +809,13 @@ private slots:
                     "[Desktop Entry]\nName=Chat\nExec=omarchy-launch-webapp https://chat.example.com/a,b\nIcon=chat\n"
                     "[Desktop Action New]\nName=Other\n"));
         QVERIFY(put(home, ".local/share/icons/hicolor/256x256/apps/chat.png"));
+        QVERIFY(put(home, ".local/share/applications/Excel.desktop",
+                    "[Desktop Entry]\nName=Excel\nExec=omarchy-launch-webapp \"https://excel.cloud.microsoft/\"\n"));
         QVERIFY(put(home, ".local/share/applications/Editor.desktop", "[Desktop Entry]\nName=Editor\nExec=nvim %F\n"));
         const QList<SystemFacts::WebApp> apps = SystemFacts::webApps(home);
-        QCOMPARE(apps.size(), 1);
+        QCOMPARE(apps.size(), 2);
+        // A quoted address loses its quotes, so the new launcher opens it.
+        QCOMPARE(apps[1].url, QString("https://excel.cloud.microsoft/"));
         QCOMPARE(apps[0].name, QString("Chat"));
         QCOMPARE(apps[0].url, QString("https://chat.example.com/a,b"));
         QCOMPARE(apps[0].iconFile, QString(".local/share/icons/hicolor/256x256/apps/chat.png"));
@@ -1399,6 +1411,17 @@ private slots:
         QCOMPARE(Restore::usedSigns(dir.path(), {"steam"}),
                  QStringList({"Files in ~/Documents", "Claude Code history", "Browser data in ~/.config/chromium",
                               "1 packages installed beyond Omarchy's own"}));
+
+        // In Omarchy Sandbox, its shared folder and the packages it borrows don't count; the rest still does.
+        put(dir.path(), "Sandbox/package.omamove", "x");
+        QCOMPARE(Restore::usedSigns(dir.path(), {"steam"}, true),
+                 QStringList({"Files in ~/Documents", "Claude Code history", "Browser data in ~/.config/chromium"}));
+        QVERIFY(Restore::usedSigns(dir.path(), {}).contains("Files in ~/Sandbox"));
+        QVERIFY(write(dir.filePath("cmdline"), "console=ttyS0 quiet rw sbuser=anna sbdisk=1\n"));
+        QVERIFY(Restore::inSandbox(dir.filePath("cmdline")));
+        QVERIFY(write(dir.filePath("cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/mapper/root rw\n"));
+        QVERIFY(!Restore::inSandbox(dir.filePath("cmdline")));
+        QVERIFY(!Restore::inSandbox(dir.filePath("missing")));
     }
 
     void diagnosticLogIsPrivate() {

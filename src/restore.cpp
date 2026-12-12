@@ -543,11 +543,22 @@ UndoResult undo(const QString &journal, const QString &home)
     return result;
 }
 
-QStringList usedSigns(const QString &home, const QStringList &packagesBeyond)
+bool inSandbox(const QString &cmdline)
+{
+    QFile file(cmdline);
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+    const QList<QByteArray> words = file.readAll().simplified().split(' ');
+    return std::any_of(words.begin(), words.end(), [](const QByteArray &word) { return word.startsWith("sbuser="); });
+}
+
+QStringList usedSigns(const QString &home, const QStringList &packagesBeyond, bool sandbox)
 {
     QStringList signs;
     // Personal folders with something in them. Omarchy makes ~/Work and its tries/ itself.
     for (const QFileInfo &folder : QDir(home).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        if (sandbox && folder.fileName() == QLatin1String("Sandbox"))
+            continue;
         QDirIterator files(folder.filePath(), QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
         if (files.hasNext())
             signs << tr("Files in %1").arg(QStringLiteral("~/") + folder.fileName());
@@ -573,7 +584,7 @@ QStringList usedSigns(const QString &home, const QStringList &packagesBeyond)
     // Omamove and what it needs are expected on the new machine.
     QStringList extra = packagesBeyond;
     extra.removeIf([](const QString &name) { return name == QLatin1String("omamove") || name == QLatin1String("age"); });
-    if (!extra.isEmpty())
+    if (!extra.isEmpty() && !sandbox)
         signs << tr("%Ln packages installed beyond Omarchy's own", nullptr, int(extra.size()));
     return signs;
 }
