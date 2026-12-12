@@ -31,6 +31,7 @@ struct Options {
     QString home;
     QString journal;        // folder for the journal and the replaced files, kept out of what's restored
     QString omarchyConfig;  // $OMARCHY_PATH/config: an existing file Omarchy ships may be replaced
+    QString skel = QStringLiteral("/etc/skel");  // what a new user's home starts with, Omarchy's defaults too
     QStringList items;      // ids of the package's items to restore
     std::function<bool(qint64 done, qint64 total)> progress;  // returning false stops between files
 };

@@ -187,6 +187,14 @@ bool rewrites(const QJsonObject &member, const ItemInfo &item, const QString &fr
     return !item.personal && from != to && member.value("homePath").toString() == QLatin1String("text");
 }
 
+// A file a fresh install put there: Omarchy's copy of a setting, the new user's
+// starting files, or the ~/.XCompose Omarchy's installer writes.
+bool isDefault(const QString &rel, const Restore::Options &options)
+{
+    return (rel.startsWith(QLatin1String(".config/")) && exists(options.omarchyConfig + '/' + rel.mid(8)))
+        || (!options.skel.isEmpty() && exists(options.skel + '/' + rel)) || rel == QLatin1String(".XCompose");
+}
+
 void setTimes(int fd, const QJsonObject &member)
 {
     const struct timespec times[2] = {{0, UTIME_OMIT},
@@ -360,8 +368,7 @@ Result restore(const PackageReader::Package &package, const Options &options)
             if (there && !rewrites(member, item, from, home) && pieces == 0
                 && checksum(target) == member.value("sha256").toString().toLatin1())
                 return next();  // already the same
-            if (there && !(rel.startsWith(QLatin1String(".config/"))
-                           && exists(options.omarchyConfig + '/' + rel.mid(8))))
+            if (there && !isDefault(rel, options))
                 return skip(tr("Something was already there, so it was kept."));
 
             const QString link = member.value("target").toString();

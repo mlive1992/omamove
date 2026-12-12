@@ -1,0 +1,604 @@
+#include "restoresteps.h"
+
+#include "diagnosticlog.h"
+#include "systemfacts.h"
+
+#include <QDir>
+#include <QEventLoopLocker>
+#include <QFile>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QProcess>
+#include <QSaveFile>
+#include <QSet>
+#include <QThread>
+
+namespace {
+
+// Runs a command to its end, on the worker thread, returning its output.
+QByteArray output(const QString &program, const QStringList &arguments, int *code = nullptr)
+{
+    QProcess process;
+    process.start(program, arguments);
+    process.waitForFinished(-1);
+    if (code)
+        *code = process.exitStatus() == QProcess::NormalExit && process.error() == QProcess::UnknownError ? process.exitCode() : -1;
+    return process.readAllStandardOutput();
+}
+
+QSet<QString> lines(const QByteArray &text)
+{
+    QSet<QString> set;
+    for (const QString &line : QString::fromUtf8(text).split('\n', Qt::SkipEmptyParts))
+        set.insert(line.trimmed());
+    set.remove(QString());
+    return set;
+}
+
+// One word for the shell, whatever it holds.
+QString quoted(const QString &text)
+{
+    return '\'' + QString(text).replace('\'', QLatin1String("'\\''")) + '\'';
+}
+
+QJsonObject outcomeJson(const RestoreSteps::Outcome &o)
+{
+    QJsonArray skipped;
+    for (const Restore::Skip &skip : o.skipped)
+        skipped.append(QJsonArray{skip.path, skip.reason});
+    return {{"finished", o.finished}, {"ok", o.ok}, {"error", o.error}, {"notes", QJsonArray::fromStringList(o.notes)},
+            {"failed", QJsonArray::fromStringList(o.failed)}, {"skipped", skipped}, {"written", o.written}};
+}
+
+RestoreSteps::Outcome outcomeFrom(const QJsonObject &json)
+{
+    RestoreSteps::Outcome o;
+    o.finished = json.value("finished").toBool();
+    o.ok = json.value("ok").toBool();
+    o.error = json.value("error").toString();
+    for (const QJsonValue &note : json.value("notes").toArray())
+        o.notes << note.toString();
+    for (const QJsonValue &failed : json.value("failed").toArray())
+        o.failed << failed.toString();
+    for (const QJsonValue &skip : json.value("skipped").toArray())
+        o.skipped << Restore::Skip{skip.toArray().at(0).toString(), skip.toArray().at(1).toString()};
+    o.written = json.value("written").toInt();
+    return o;
+}
+
+// The file-restoring steps, newest first, as Undo takes them back.
+const QStringList journals{"secrets", "personal", "settings", "plugins-themes", "apps"};
+
+}
+
+RestoreSteps::RestoreSteps(const Config &config, QObject *parent) : QObject(parent), m_config(config)
+{
+    QDir().mkpath(m_config.state);
+    // The terminal runs detached, so its script says it's done by leaving a
+    // status file, and the folder's change says so here: no polling.
+    m_watcher = new QFileSystemWatcher({m_config.state}, this);
+}
+
+RestoreSteps::~RestoreSteps()
+{
+    for (QThread *thread : std::as_const(m_threads))
+        thread->wait();
+}
+
+QString RestoreSteps::journal(const QString &name) const
+{
+    return m_config.state + QStringLiteral("/journal/") + name;
+}
+
+bool RestoreSteps::openPackage(QString *error)
+{
+    m_package = PackageReader::open(m_index);
+    *error = m_package.error;
+    return m_package.ok();
+}
+
+bool RestoreSteps::start(const QString &index, const QStringList &items, QString *error)
+{
+    m_index = QFileInfo(index).absoluteFilePath();
+    m_items = items;
+    m_step = Check;
+    m_outcomes.clear();
+    if (!openPackage(error))
+        return false;
+    save();
+    return true;
+}
+
+bool RestoreSteps::resume()
+{
+    QFile file(m_config.state + QStringLiteral("/session.json"));
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+    const QJsonObject session = QJsonDocument::fromJson(file.readAll()).object();
+    m_index = session.value("index").toString();
+    m_items.clear();
+    for (const QJsonValue &item : session.value("items").toArray())
+        m_items << item.toString();
+    m_step = Step(session.value("step").toInt());
+    const QJsonObject outcomes = session.value("outcomes").toObject();
+    for (auto it = outcomes.begin(); it != outcomes.end(); ++it)
+        m_outcomes.insert(it.key().toInt(), outcomeFrom(it.value().toObject()));
+    QString error;
+    openPackage(&error);  // a moved package shows when its step runs
+    return !m_index.isEmpty();
+}
+
+void RestoreSteps::save() const
+{
+    QJsonObject outcomes;
+    for (auto it = m_outcomes.begin(); it != m_outcomes.end(); ++it)
+        outcomes.insert(QString::number(it.key()), outcomeJson(it.value()));
+    QSaveFile file(m_config.state + QStringLiteral("/session.json"));
+    file.setDirectWriteFallback(false);
+    const QByteArray json = QJsonDocument(QJsonObject{{"index", m_index},
+                                                      {"items", QJsonArray::fromStringList(m_items)},
+                                                      {"step", int(m_step)},
+                                                      {"outcomes", outcomes}}).toJson();
+    if (file.open(QIODevice::WriteOnly) && file.write(json) == json.size())
+        file.commit();
+}
+
+void RestoreSteps::runWorker(const Work &work, const std::function<void(const Outcome &)> &then)
+{
+    QThread *thread = QThread::create([this, work, then] {
+        QEventLoopLocker locker;
+        const Outcome outcome = work();
+        QMetaObject::invokeMethod(this, [then, outcome] { then(outcome); }, Qt::QueuedConnection);
+    });
+    m_threads << thread;
+    connect(thread, &QThread::finished, this, [this, thread] {
+        m_threads.removeOne(thread);
+        thread->deleteLater();
+    });
+    thread->start();
+}
+
+void RestoreSteps::runInTerminal(const QString &script, const std::function<void(int)> &then)
+{
+    // Sudo asks in Omarchy's own terminal, never in this window (§11a). The
+    // script leaves its exit code behind even when the terminal is closed on it.
+    const QString path = m_config.state + QStringLiteral("/step.sh"), status = m_config.state + QStringLiteral("/step.status");
+    QFile::remove(status);
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    const QByteArray body = "#!/bin/bash\nstatus=" + quoted(status).toUtf8()
+        + "\ntrap 'code=$?; echo $code > \"$status.tmp\" && mv \"$status.tmp\" \"$status\"' EXIT\n" + script.toUtf8();
+    if (!file.open(QIODevice::WriteOnly) || file.write(body) != body.size() || !file.commit()) {
+        then(-1);
+        return;
+    }
+    auto connection = std::make_shared<QMetaObject::Connection>();
+    *connection = connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this, status, then, connection] {
+        QFile done(status);
+        if (!done.open(QIODevice::ReadOnly))
+            return;
+        const int code = done.readAll().trimmed().toInt();
+        done.remove();
+        disconnect(*connection);
+        then(code);
+    });
+    if (!QProcess::startDetached(QStringLiteral("omarchy-launch-floating-terminal-with-presentation"),
+                                 {QStringLiteral("bash"), quoted(path)})) {
+        disconnect(*connection);
+        then(-1);
+    }
+}
+
+void RestoreSteps::finishStep(const Outcome &outcome)
+{
+    Outcome o = outcome;
+    o.finished = true;
+    m_outcomes.insert(m_step, o);
+    m_running = false;
+    save();
+    DiagnosticLog::info(QStringLiteral("Restore step %1 finished: %2 %3").arg(int(m_step)).arg(o.ok).arg(o.error));
+    emit stepFinished(m_step);
+}
+
+void RestoreSteps::run()
+{
+    if (m_running || m_step == Finish)
+        return;
+    m_running = true;
+    const auto done = [this](const Outcome &outcome) { finishStep(outcome); };
+    switch (m_step) {
+    case Check:
+        runWorker([this] { return check(); }, done);
+        break;
+    case Snapshot:
+        runInTerminal(QStringLiteral("omarchy-snapshot create\n"), [this](int code) {
+            Outcome o;
+            o.ok = code == 0;
+            if (code == 127)
+                o.error = tr("Snapshots aren't set up on this computer, so app installs can't be rolled back.");
+            else if (code < 0)
+                o.error = tr("Omarchy's terminal couldn't be opened.");
+            else if (code != 0)
+                o.error = tr("The snapshot couldn't be made, so app installs can't be rolled back.");
+            finishStep(o);
+        });
+        break;
+    case Apps:
+    case PluginsThemes:
+        runWorker(
+            [this] {
+                Outcome o;
+                const QString script = m_step == Apps ? appsScript(&o) : pluginsThemesScript(&o);
+                o.notes.prepend(script);  // carried to the main thread, taken off below
+                return o;
+            },
+            [this, done](const Outcome &prepared) {
+                Outcome before = prepared;
+                const QString script = before.notes.takeFirst();
+                const auto result = [this, done, before] {
+                    runWorker([this, before] {
+                        Outcome o = m_step == Apps ? appsResult() : pluginsThemesResult();
+                        o.notes = before.notes + o.notes;
+                        o.failed = before.failed + o.failed;
+                        o.skipped = before.skipped + o.skipped;
+                        o.written += before.written;
+                        return o;
+                    }, done);
+                };
+                if (script.isEmpty())
+                    result();
+                else
+                    runInTerminal(script, [result](int) { result(); });
+            });
+        break;
+    case Settings:
+        runWorker([this] { return settings(); }, done);
+        break;
+    case Personal:
+        runWorker([this] {
+            return restoreGroups({QStringLiteral("personal")}, QStringLiteral("personal"));
+        }, done);
+        break;
+    case Secrets:
+        runWorker([this] {
+            if (!m_package.manifest.value("encrypted").toBool()) {
+                Outcome o;
+                o.ok = true;
+                o.notes << tr("This package isn't encrypted, so it holds no secrets.");
+                return o;
+            }
+            return restoreGroups({QStringLiteral("secrets")}, QStringLiteral("secrets"));
+        }, done);
+        break;
+    case Finish:
+        break;
+    }
+}
+
+void RestoreSteps::next()
+{
+    const Outcome current = m_outcomes.value(m_step);
+    if (m_running || m_step == Finish || !current.finished || !current.ok)
+        return;
+    m_step = Step(m_step + 1);
+    if (m_step == Finish)
+        m_outcomes.insert(Finish, Outcome{true, true, {}, {}, {}, {}, 0});
+    save();
+}
+
+void RestoreSteps::skipSnapshot()
+{
+    Outcome &o = m_outcomes[Snapshot];
+    if (m_step != Snapshot || m_running || !o.finished || o.ok)
+        return;
+    o.ok = true;
+    o.notes << tr("No snapshot was made, so app installs can't be rolled back.");
+    next();
+}
+
+RestoreSteps::Outcome RestoreSteps::check()
+{
+    Outcome o;
+    QString error;
+    if (!openPackage(&error)) {
+        o.error = error;
+        return o;
+    }
+    o.error = PackageReader::verify(m_package, [this](qint64 done, qint64 total) {
+        QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
+        return true;
+    });
+    if (!o.error.isEmpty())
+        return o;
+
+    const QString packed = m_package.manifest.value("omarchyVersion").toString();
+    const QString here = QString::fromUtf8(output(QStringLiteral("omarchy-version"), {})).trimmed().section('-', 0, 0);
+    switch (PackageReader::versionFit(packed, here)) {
+    case PackageReader::VersionFit::Refused:
+        o.error = tr("This package was made on Omarchy %1, and can't be restored onto Omarchy %2. Both need to be 4.6 or newer 4.x.")
+                      .arg(packed.isEmpty() ? tr("an unknown version") : packed, here.isEmpty() ? tr("an unknown version") : here);
+        return o;
+    case PackageReader::VersionFit::OlderHere:
+        o.notes << tr("This package was made on a newer Omarchy (%1), so some of its settings may not apply on %2.").arg(packed, here);
+        break;
+    case PackageReader::VersionFit::Fits:
+        break;
+    }
+
+    // A fresh install only (§5.3), with no way round it.
+    const QStringList beyond = SystemFacts::packagesBeyond(QString::fromUtf8(output(QStringLiteral("pacman"), {"-Qqe"})),
+                                                           SystemFacts::omarchyPackages(m_config.omarchyPath));
+    o.failed = Restore::usedSigns(m_config.home, beyond);
+    if (!o.failed.isEmpty()) {
+        o.error = tr("This computer is already in use. Restoring is only for a fresh Omarchy install, so nothing was changed.");
+        return o;
+    }
+
+    const QString from = m_package.manifest.value("home").toString();
+    if (!from.isEmpty() && from != m_config.home) {
+        const Restore::Preview preview = Restore::preview(m_package, m_items, m_config.home);
+        o.notes << tr("Your home folder was %1 and is now %2: %Ln settings files will be changed to match.", nullptr,
+                      int(preview.rewritten.size())).arg(from, m_config.home);
+    }
+    o.ok = true;
+    return o;
+}
+
+RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, const QString &name)
+{
+    QStringList ids;
+    for (const QJsonValue &value : m_package.manifest.value("items").toArray()) {
+        const QJsonObject item = value.toObject();
+        const QString id = item.value("id").toString();
+        if (m_items.contains(id) && (groups.contains(item.value("group").toString()) || groups.contains(id)
+                                     || (groups.contains(QStringLiteral("handmade")) && id.startsWith(QLatin1String("handmade.")))))
+            ids << id;
+    }
+    Outcome o;
+    if (ids.isEmpty()) {
+        o.ok = true;
+        return o;
+    }
+    Restore::Options options;
+    options.home = m_config.home;
+    options.journal = journal(name);
+    options.omarchyConfig = m_config.omarchyPath + QStringLiteral("/config");
+    options.skel = m_config.skel;
+    options.items = ids;
+    options.progress = [this](qint64 done, qint64 total) {
+        QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
+        return true;
+    };
+    const Restore::Result result = Restore::restore(m_package, options);
+    o.ok = result.status == Restore::Result::Done;
+    o.error = result.error;
+    o.skipped = result.skipped;
+    o.written = result.written;
+    return o;
+}
+
+namespace {
+
+QStringList reportLines(const PackageReader::Package &package, const QString &name)
+{
+    for (const auto &[file, data] : package.report)
+        if (file == name)
+            return QString::fromUtf8(data).split('\n', Qt::SkipEmptyParts);
+    return {};
+}
+
+QJsonArray reportJson(const PackageReader::Package &package, const QString &name)
+{
+    for (const auto &[file, data] : package.report)
+        if (file == name)
+            return QJsonDocument::fromJson(data).array();
+    return {};
+}
+
+QString desktopFile(const QString &home, const QString &name)
+{
+    return home + QStringLiteral("/.local/share/applications/") + name + QStringLiteral(".desktop");
+}
+
+}
+
+QString RestoreSteps::appsScript(Outcome *o)
+{
+    // Already installed is left be; a package the repositories don't have is
+    // listed, since one missing name would stop pacman installing any of them.
+    const QSet<QString> installed = lines(output(QStringLiteral("pacman"), {"-Qq"}));
+    const QSet<QString> available = lines(output(QStringLiteral("pacman"), {"-Slq"}));
+    QStringList script, repo;
+    if (m_items.contains(QStringLiteral("reinstall.repo")))
+        for (const QString &name : reportLines(m_package, QStringLiteral("packages.txt"))) {
+            if (installed.contains(name))
+                continue;
+            if (available.contains(name))
+                repo << quoted(name);
+            else
+                o->failed << tr("%1 isn't in the package repositories.").arg(name);
+        }
+    if (!repo.isEmpty())
+        script << QStringLiteral("omarchy-pkg-add ") + repo.join(' ');
+    if (m_items.contains(QStringLiteral("reinstall.aur")))
+        for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
+            if (!installed.contains(name))
+                script << QStringLiteral("omarchy-pkg-aur-add ") + quoted(name) + QStringLiteral(" || true");
+    if (m_items.contains(QStringLiteral("reinstall.flatpak"))) {
+        const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
+        QStringList wanted;
+        for (const QString &id : reportLines(m_package, QStringLiteral("flatpak.txt")))
+            if (!flatpaks.contains(id))
+                wanted << quoted(id);
+        if (!wanted.isEmpty())
+            script << QStringLiteral("flatpak install -y --noninteractive flathub ") + wanted.join(' ') + QStringLiteral(" || true");
+    }
+    if (m_items.contains(QStringLiteral("reinstall.webapps"))) {
+        // The icons first, so each launcher finds its own rather than fetching one.
+        const Outcome icons = restoreGroups({QStringLiteral("reinstall.webapps")}, QStringLiteral("apps"));
+        o->skipped += icons.skipped;
+        o->written += icons.written;
+        for (const QJsonValue &value : reportJson(m_package, QStringLiteral("webapps.json"))) {
+            const QJsonObject app = value.toObject();
+            const QString name = app.value("name").toString(), iconFile = app.value("iconFile").toString();
+            if (name.isEmpty() || QFileInfo::exists(desktopFile(m_config.home, name)))
+                continue;
+            QString icon = app.value("icon").toString();
+            if (QDir::isAbsolutePath(icon))
+                icon = iconFile.isEmpty() ? QString() : m_config.home + '/' + iconFile;
+            script << QStringLiteral("omarchy-webapp-install %1 %2 %3 || true")
+                          .arg(quoted(name), quoted(app.value("url").toString()), quoted(icon));
+        }
+    }
+    return script.isEmpty() ? QString() : script.join('\n') + '\n';
+}
+
+RestoreSteps::Outcome RestoreSteps::appsResult()
+{
+    Outcome o;
+    const QSet<QString> installed = lines(output(QStringLiteral("pacman"), {"-Qq"}));
+    const QSet<QString> available = lines(output(QStringLiteral("pacman"), {"-Slq"}));
+    if (m_items.contains(QStringLiteral("reinstall.repo")))
+        for (const QString &name : reportLines(m_package, QStringLiteral("packages.txt")))
+            if (!installed.contains(name) && available.contains(name))
+                o.failed << tr("%1 couldn't be installed.").arg(name);
+    if (m_items.contains(QStringLiteral("reinstall.aur")))
+        for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
+            if (!installed.contains(name))
+                o.failed << tr("%1 couldn't be installed.").arg(name);
+    if (m_items.contains(QStringLiteral("reinstall.flatpak"))) {
+        const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
+        for (const QString &id : reportLines(m_package, QStringLiteral("flatpak.txt")))
+            if (!flatpaks.contains(id))
+                o.failed << tr("%1 couldn't be installed.").arg(id);
+    }
+    if (m_items.contains(QStringLiteral("reinstall.webapps")))
+        for (const QJsonValue &value : reportJson(m_package, QStringLiteral("webapps.json"))) {
+            const QString name = value.toObject().value("name").toString();
+            if (!name.isEmpty() && !QFileInfo::exists(desktopFile(m_config.home, name)))
+                o.failed << tr("The web app %1 couldn't be added.").arg(name);
+        }
+    o.ok = true;  // what didn't install is listed, and the restore goes on
+    return o;
+}
+
+QString RestoreSteps::pluginsThemesScript(Outcome *o)
+{
+    // Plugins run unsandboxed in the shell, so each one is added the way
+    // Omarchy adds it: the user reads its warning and says yes in the terminal.
+    // Installing a theme also switches to it, so the one in use is put back after.
+    QStringList script{QStringLiteral("before=$(cat \"$HOME/.local/state/omarchy/current/theme.name\" 2>/dev/null)")};
+    bool any = false;
+    for (const auto &[kind, file] : {std::pair{QStringLiteral("plugins"), QStringLiteral("plugins.json")},
+                                     std::pair{QStringLiteral("themes"), QStringLiteral("themes.json")}}) {
+        if (!m_items.contains(QStringLiteral("reinstall.") + kind))
+            continue;
+        for (const QJsonValue &value : reportJson(m_package, file)) {
+            const QJsonObject source = value.toObject();
+            const QString name = source.value("name").toString(), how = source.value("kind").toString();
+            const QString folder = m_config.home + QStringLiteral("/.config/omarchy/") + kind + '/' + name;
+            if (how == QLatin1String("git") && !source.value("url").toString().isEmpty()) {
+                if (QFileInfo::exists(folder))
+                    continue;
+                script << (kind == QLatin1String("plugins") ? QStringLiteral("omarchy-plugin-add ") : QStringLiteral("omarchy-theme-install "))
+                              + quoted(source.value("url").toString()) + QStringLiteral(" || true");
+                any = true;
+            } else if (how == QLatin1String("link")) {
+                o->failed << tr("%1 was a link to %2 on the old computer, so it can't be brought.").arg(name, source.value("target").toString());
+            } else if (how == QLatin1String("package")) {
+                o->notes << tr("%1 comes with an installed package, so it arrives with the apps.").arg(name);
+            }
+        }
+    }
+    script << QStringLiteral("[ -n \"$before\" ] && omarchy-theme-set \"$before\"");
+    return any ? script.join('\n') + '\n' : QString();
+}
+
+RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
+{
+    Outcome o;
+    for (const auto &[kind, file] : {std::pair{QStringLiteral("plugins"), QStringLiteral("plugins.json")},
+                                     std::pair{QStringLiteral("themes"), QStringLiteral("themes.json")}}) {
+        if (!m_items.contains(QStringLiteral("reinstall.") + kind))
+            continue;
+        for (const QJsonValue &value : reportJson(m_package, file)) {
+            const QJsonObject source = value.toObject();
+            const QString name = source.value("name").toString();
+            if (source.value("kind").toString() == QLatin1String("git")
+                && !QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/") + kind + '/' + name))
+                o.failed << tr("%1 couldn't be added from %2.").arg(name, source.value("url").toString());
+        }
+    }
+    // Made by hand: copied from the package, after the installs, which replace a folder of the same name.
+    const Outcome made = restoreGroups({QStringLiteral("handmade")}, QStringLiteral("plugins-themes"));
+    o.ok = made.ok;
+    o.error = made.error;
+    o.skipped = made.skipped;
+    o.written = made.written;
+    return o;
+}
+
+RestoreSteps::Outcome RestoreSteps::settings()
+{
+    // Only errors the new settings bring count; ones already there are not ours (§11a).
+    // shortcut: Hyprland's "no errors" line is dropped by its wording; compare
+    // structured output if hyprctl gains a JSON form for config errors.
+    const auto errors = [] {
+        QSet<QString> set = lines(output(QStringLiteral("hyprctl"), {"configerrors"}));
+        set.removeIf([](const QString &line) { return line.contains(QLatin1String("no errors"), Qt::CaseInsensitive); });
+        return set;
+    };
+    const QSet<QString> before = errors();
+    Outcome o = restoreGroups({"omarchy", "apps", "agents", "browsers", "other"}, QStringLiteral("settings"));
+    if (!o.ok)
+        return o;
+    output(QStringLiteral("hyprctl"), {"reload"});
+    const QSet<QString> fresh = errors() - before;
+    QStringList found(fresh.begin(), fresh.end());
+    found.sort();
+    const QString shellFile = m_config.home + QStringLiteral("/.config/omarchy/shell.json");
+    QFile shell(shellFile);
+    if (shell.exists() && (!shell.open(QIODevice::ReadOnly) || QJsonDocument::fromJson(shell.readAll()).isNull()))
+        found << tr("The shell's settings file isn't valid JSON.");
+    int code = 0;
+    output(QStringLiteral("omarchy-shell"), {"shell", "ping"}, &code);
+    if (code != 0)
+        found << tr("The Omarchy shell didn't answer after the settings changed.");
+    // Listed with the offer to take the step back; going on with them is the user's call.
+    if (!found.isEmpty()) {
+        o.failed = found;
+        o.notes << tr("The restored settings brought errors. Take this step back to return to the settings from before.");
+    }
+    return o;
+}
+
+Restore::UndoResult RestoreSteps::revertSettings()
+{
+    const Restore::UndoResult undone = Restore::undo(journal(QStringLiteral("settings")), m_config.home);
+    if (m_step == Settings && !m_running) {
+        output(QStringLiteral("hyprctl"), {"reload"});
+        Outcome &o = m_outcomes[Settings];
+        o.failed.clear();
+        o.notes << tr("The settings were taken back, so this computer keeps its own.");
+        save();
+    }
+    return undone;
+}
+
+Restore::UndoResult RestoreSteps::undoAll()
+{
+    Restore::UndoResult all;
+    for (const QString &name : journals) {
+        const Restore::UndoResult undone = Restore::undo(journal(name), m_config.home);
+        all.putBack += undone.putBack;
+        all.removed += undone.removed;
+        all.kept += undone.kept;
+    }
+    if (all.kept.isEmpty()) {
+        QFile::remove(m_config.state + QStringLiteral("/session.json"));
+        QFile::remove(m_config.state + QStringLiteral("/step.sh"));
+    }
+    return all;
+}

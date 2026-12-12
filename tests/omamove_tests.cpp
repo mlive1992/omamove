@@ -28,6 +28,7 @@
 #include "packagereader.h"
 #include "pathrewrite.h"
 #include "restore.h"
+#include "restoresteps.h"
 #include "pathsafety.h"
 #include "scanner.h"
 #include "systemfacts.h"
@@ -174,7 +175,86 @@ QString freshHome(const QString &dir, Restore::Options *options) {
     options->home = home;
     options->journal = dir + "/journal";
     options->omarchyConfig = dir + "/omarchy/config";
+    options->skel = dir + "/skel";
     return home;
+}
+
+// Stand-ins for Omarchy's commands, pacman, hyprctl and the floating
+// terminal: each logs its arguments to fake/log, keeps its state in fake/, and
+// fails when its name is in fake/fail. They write only into fake/ and the test home.
+QString fakeCommands(const QString &dir, const QString &home) {
+    const QString bin = dir + "/bin", fake = dir + "/fake";
+    QDir().mkpath(bin);
+    QDir().mkpath(fake);
+    const QMap<QString, QString> scripts{
+        {"omarchy-launch-floating-terminal-with-presentation", "bash -c \"$*\""},
+        {"omarchy-version", "cat \"$F/version\""},
+        {"omarchy-snapshot", "fails && exit \"$(cat \"$F/snapshot-code\" 2>/dev/null || echo 1)\"; exit 0"},
+        {"pacman", "case $1 in -Qq) cat \"$F/installed\";; -Slq) cat \"$F/available\";; -Qqe) cat \"$F/explicit\" 2>/dev/null;; esac"},
+        {"omarchy-pkg-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
+        {"omarchy-pkg-aur-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
+        {"flatpak", "case $1 in list) cat \"$F/flatpaks\" 2>/dev/null;; install) shift 4; printf '%s\\n' \"$@\" >> \"$F/flatpaks\";; esac"},
+        {"omarchy-webapp-install", "fails && exit 1; mkdir -p \"$H/.local/share/applications\"; touch \"$H/.local/share/applications/$1.desktop\""},
+        {"omarchy-plugin-add", "fails && exit 1; mkdir -p \"$H/.config/omarchy/plugins/$(basename \"$1\" .git)\""},
+        {"omarchy-theme-install", "fails && exit 1; mkdir -p \"$H/.config/omarchy/themes/$(basename \"$1\" .git)\""},
+        {"omarchy-theme-set", "true"},
+        {"hyprctl", "case $1 in configerrors) cat \"$F/errors\" 2>/dev/null || echo 'no errors';; reload) [ -f \"$F/errors-after\" ] && cp \"$F/errors-after\" \"$F/errors\"; true;; esac"},
+        {"omarchy-shell", "true"},
+    };
+    for (auto it = scripts.begin(); it != scripts.end(); ++it) {
+        const QString path = bin + '/' + it.key();
+        write(path, QString("#!/bin/bash\nF=%1\nH=%2\necho \"%3 $*\" >> \"$F/log\"\n"
+                            "fails() { grep -qx '%3' \"$F/fail\" 2>/dev/null; }\n%4\n")
+                        .arg(fake, home, it.key(), it.value()).toUtf8());
+        QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+    write(fake + "/version", "4.6.1-1\n");
+    write(fake + "/installed", "base\ngit\n");
+    write(fake + "/available", "base\ngit\nsteam\n");
+    qputenv("PATH", (bin + ':' + qEnvironmentVariable("PATH")).toUtf8());
+    return fake;
+}
+
+// A package with every kind of step in it: personal files, settings, a theme
+// made by hand, a web app's icon, and lists to reinstall.
+QString packForSteps(const QString &dir, QStringList *items) {
+    const QString old = dir + "/home/alex";
+    QList<Scanner::Item> packed = makePackHome(old);
+    put(old, ".config/omarchy/themes/mine/colors.toml", "accent = \"#ffffff\"\n");
+    put(old, ".local/share/icons/hicolor/256x256/apps/HEY.png", "png");
+    Scanner::Item mine;
+    mine.id = "handmade.themes.mine";
+    mine.group = "reinstall";
+    mine.travel = "copy";
+    mine.tree = ".config/omarchy/themes/mine";
+    Scanner::Item icons;
+    icons.id = "reinstall.webapps";
+    icons.group = "reinstall";
+    icons.travel = "copy";
+    icons.paths = {".local/share/icons/hicolor/256x256/apps/HEY.png"};
+    packed << mine << icons;
+    PackageWriter::Options options = packOptions(old, dir + "/package");
+    options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}};
+    options.report = {
+        {"packages.txt", "steam\nghost\ngit\n"},
+        {"aur.txt", "yay-thing\n"},
+        {"flatpak.txt", "org.example.App\n"},
+        {"webapps.json", R"([{"name":"HEY","url":"https://hey.com","icon":"HEY","iconFile":".local/share/icons/hicolor/256x256/apps/HEY.png"}])"},
+        {"plugins.json", R"([{"name":"weather","kind":"git","url":"https://example.com/weather.git"}])"},
+        {"themes.json", R"([{"name":"tokyo","kind":"git","url":"https://example.com/tokyo.git"},{"name":"linked","kind":"link","target":"/srv/themes/linked"}])"},
+    };
+    if (PackageWriter::pack(packed, options).status != PackageWriter::Result::Done)
+        return {};
+    *items = {"personal:Docs", "apps.app", "handmade.themes.mine", "reinstall.webapps", "reinstall.repo", "reinstall.aur",
+              "reinstall.flatpak", "reinstall.plugins", "reinstall.themes"};
+    return dir + "/package/test-2026-12-12.omamove";
+}
+
+// Runs the current step to its end.
+bool runStep(RestoreSteps &steps) {
+    QSignalSpy finished(&steps, &RestoreSteps::stepFinished);
+    steps.run();
+    return finished.wait(30000);
 }
 
 // Runs the README's own commands, as someone recovering by hand would.
@@ -1024,6 +1104,154 @@ private slots:
         QCOMPARE(result.status, Restore::Result::Failed);
         QVERIFY2(result.error.endsWith("../escaped"), qPrintable(result.error));
         QCOMPARE(snapshot(dir.filePath("home")), before);
+    }
+
+    void restoreStepsRunWithOmarchysCommands() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        QVERIFY(!index.isEmpty());
+        const QString home = dir.filePath("home/anna");
+        put(home, ".config/app/settings.conf", "omarchy default\n");
+        put(dir.path(), "omarchy/config/app/settings.conf", "omarchy default\n");
+        QDir().mkpath(home + "/Work/tries");
+        const QString fake = fakeCommands(dir.path(), home);
+        const QMap<QString, QString> outside = [&] {
+            QMap<QString, QString> files = snapshot(dir.path());
+            files.removeIf([](const auto &it) { return it.key().startsWith("home/anna/") || it.key().startsWith("fake/"); });
+            return files;
+        }();
+
+        RestoreSteps steps({home, home + "/.local/state/omamove/restore", dir.filePath("omarchy"), dir.filePath("skel")});
+        QString error;
+        QVERIFY2(steps.start(index, items, &error), qPrintable(error));
+
+        // 1: checked, with the move to another home said up front.
+        QVERIFY(runStep(steps));
+        QVERIFY2(steps.outcome(RestoreSteps::Check).ok, qPrintable(steps.outcome(RestoreSteps::Check).error));
+        QVERIFY(steps.outcome(RestoreSteps::Check).notes.value(0).startsWith("Your home folder was "));
+        steps.next();
+
+        // 2: no snapper here, so it stops, until the user goes on without one.
+        write(fake + "/fail", "omarchy-snapshot\n");
+        write(fake + "/snapshot-code", "127");
+        QVERIFY(runStep(steps));
+        QVERIFY(!steps.outcome(RestoreSteps::Snapshot).ok);
+        steps.next();
+        QCOMPARE(steps.step(), RestoreSteps::Snapshot);
+        steps.skipSnapshot();
+        QCOMPARE(steps.step(), RestoreSteps::Apps);
+
+        // 3: what's missing installs in the terminal; what the repositories lack is listed.
+        QVERIFY(runStep(steps));
+        const RestoreSteps::Outcome apps = steps.outcome(RestoreSteps::Apps);
+        QCOMPARE(apps.failed, QStringList({"ghost isn't in the package repositories."}));
+        const QByteArray log = readFile(fake + "/log");
+        QVERIFY2(log.contains("omarchy-pkg-add steam\n"), log.constData());
+        QVERIFY(log.contains("omarchy-pkg-aur-add yay-thing\n"));
+        QVERIFY(log.contains("flatpak install -y --noninteractive flathub org.example.App\n"));
+        QVERIFY(log.contains("omarchy-webapp-install HEY https://hey.com HEY\n"));
+        QVERIFY(QFileInfo::exists(home + "/.local/share/icons/hicolor/256x256/apps/HEY.png"));
+        steps.next();
+
+        // 4: plugins are added the way Omarchy adds them, asking first: never with --yes.
+        QVERIFY(runStep(steps));
+        const RestoreSteps::Outcome plugins = steps.outcome(RestoreSteps::PluginsThemes);
+        QVERIFY(readFile(fake + "/log").contains("omarchy-plugin-add https://example.com/weather.git\n"));
+        QVERIFY(readFile(fake + "/log").contains("omarchy-theme-install https://example.com/tokyo.git\n"));
+        QCOMPARE(plugins.failed, QStringList({"linked was a link to /srv/themes/linked on the old computer, so it can't be brought."}));
+        QCOMPARE(readFile(home + "/.config/omarchy/themes/mine/colors.toml"), QByteArray("accent = \"#ffffff\"\n"));
+        steps.next();
+
+        // 5: a setting that brings a config error is listed, and can be taken back.
+        write(fake + "/errors-after", "hyprland.lua:3: unknown option\n");
+        QVERIFY(runStep(steps));
+        QCOMPARE(steps.outcome(RestoreSteps::Settings).failed, QStringList({"hyprland.lua:3: unknown option"}));
+        QCOMPARE(readFile(home + "/.config/app/settings.conf"), QByteArray("x=1\n"));
+        steps.revertSettings();
+        QCOMPARE(readFile(home + "/.config/app/settings.conf"), QByteArray("omarchy default\n"));
+        QVERIFY(steps.outcome(RestoreSteps::Settings).failed.isEmpty());
+        steps.next();
+
+        // 6 and 7: personal files; no secrets in a package that isn't encrypted.
+        QVERIFY(runStep(steps));
+        QCOMPARE(readFile(home + "/Docs/letter.txt"), QByteArray("dear"));
+        steps.next();
+        QVERIFY(runStep(steps));
+        QCOMPARE(steps.outcome(RestoreSteps::Secrets).notes, QStringList({"This package isn't encrypted, so it holds no secrets."}));
+        steps.next();
+        QCOMPARE(steps.step(), RestoreSteps::Finish);
+
+        // Nothing outside the home was touched, except by the stand-ins.
+        QMap<QString, QString> after = snapshot(dir.path());
+        after.removeIf([](const auto &it) { return it.key().startsWith("home/anna/") || it.key().startsWith("fake/"); });
+        QCOMPARE(after, outside);
+
+        // Undo takes back the files; app installs are the snapshot's to undo.
+        QVERIFY(steps.undoAll().kept.isEmpty());
+        QVERIFY(!QFileInfo::exists(home + "/Docs"));
+        QVERIFY(!QFileInfo::exists(home + "/.config/omarchy/themes/mine"));
+        QVERIFY(!QFileInfo::exists(home + "/.local/share/icons/hicolor/256x256/apps/HEY.png"));
+        QVERIFY(!QFileInfo::exists(home + "/.local/state/omamove/restore/session.json"));
+        qputenv("PATH", path);
+    }
+
+    void restoreStepsCarryOnAfterRestarting() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        const QString home = dir.filePath("home/anna"), state = home + "/.local/state/omamove/restore";
+        QDir().mkpath(home);
+        const QString fake = fakeCommands(dir.path(), home);
+        {
+            RestoreSteps steps({home, state, dir.filePath("omarchy"), dir.filePath("skel")});
+            QString error;
+            QVERIFY(steps.start(index, {"personal:Docs"}, &error));
+            QVERIFY(runStep(steps));
+            steps.next();
+            QVERIFY(runStep(steps));
+        }
+        // The app closed after the snapshot: it comes back at the snapshot, done, waiting to go on.
+        RestoreSteps again({home, state, dir.filePath("omarchy"), dir.filePath("skel")});
+        QVERIFY(again.resume());
+        QCOMPARE(again.step(), RestoreSteps::Snapshot);
+        QVERIFY(again.outcome(RestoreSteps::Snapshot).ok);
+        QCOMPARE(readFile(fake + "/log").count("omarchy-snapshot create"), 1);
+        again.next();
+        while (again.step() != RestoreSteps::Finish) {
+            QVERIFY(runStep(again));
+            QVERIFY2(again.outcome(again.step()).ok, qPrintable(again.outcome(again.step()).error));
+            again.next();
+        }
+        QCOMPARE(readFile(home + "/Docs/letter.txt"), QByteArray("dear"));
+        // Only what was chosen: no lists, so nothing was installed.
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-add"));
+        qputenv("PATH", path);
+    }
+
+    void restoreStepsStopOnAUsedComputerOrAnotherVersion() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        const QString home = dir.filePath("home/anna");
+        put(home, "Documents/cv.pdf", "mine");
+        const QString fake = fakeCommands(dir.path(), home);
+        RestoreSteps steps({home, home + "/.local/state/omamove/restore", dir.filePath("omarchy"), dir.filePath("skel")});
+        QString error;
+        QVERIFY(steps.start(index, items, &error));
+        QVERIFY(runStep(steps));
+        QCOMPARE(steps.outcome(RestoreSteps::Check).failed, QStringList({"Files in ~/Documents"}));
+        steps.next();
+        QCOMPARE(steps.step(), RestoreSteps::Check);
+
+        QFile::remove(home + "/Documents/cv.pdf");
+        write(fake + "/version", "5.0\n");
+        QVERIFY(runStep(steps));
+        QVERIFY(steps.outcome(RestoreSteps::Check).error.startsWith("This package was made on Omarchy 4.6.1, and can't be restored onto Omarchy 5.0."));
+        qputenv("PATH", path);
     }
 
     void usedSignsSpotAHomeInUse() {
