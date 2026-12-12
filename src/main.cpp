@@ -4,6 +4,7 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
+#include <QLocale>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -38,6 +39,14 @@ int main(int argc, char *argv[]) {
     // re-evaluated when the Omarchy language changes.
     Translator translator;
     app.installTranslator(&translator);
+    // Omamove is English only, so numbers, dates and the layout stay English
+    // whatever language Omarchy is set to; the Translator would follow it.
+    const auto keepEnglish = [] {
+        QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));
+        QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+    };
+    keepEnglish();
+    QObject::connect(&translator, &Translator::changed, &app, keepEnglish);
 
     Theme theme;
     PortalFilePicker picker;

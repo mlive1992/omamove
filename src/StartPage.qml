@@ -20,6 +20,10 @@ Item {
         implicitHeight: content.implicitHeight + win.gap * 1.5
         radius: theme.radius
         color: area.containsMouse && way.enabled ? theme.colors.selection : "transparent"
+        Accessible.role: Accessible.Button
+        Accessible.name: way.heading
+        Accessible.description: way.body
+        Accessible.onPressAction: way.chosen()
         opacity: enabled ? 1 : 0.5
 
         RowLayout {

@@ -1572,9 +1572,9 @@ private slots:
         QCOMPARE(restore.step(), int(RestoreSteps::Finish));
         QCOMPARE(item(window->contentItem(), "stepHeading")->property("text").toString(), QString("Your new install is ready"));
 
-        // Undo asks first; Escape keeps everything.
+        // U asks to undo; Escape keeps everything.
         auto *question = window->findChild<QObject *>("undoQuestion");
-        QMetaObject::invokeMethod(question, "open");
+        QTest::keyClick(window, Qt::Key_U);
         QTRY_VERIFY(question->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!question->property("visible").toBool());
@@ -1598,6 +1598,8 @@ private slots:
         QVERIFY(!restore.active());
         QVERIFY(!restore.openError().isEmpty());
         QVERIFY(!restore.canResume());
+        // Nothing is made in the home folder until a package opens.
+        QVERIFY(!QFileInfo::exists(dir.filePath("home/.local/state/omamove")));
     }
 
     void windowLoadsAndAnswersTheKeyboard() {

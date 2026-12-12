@@ -21,8 +21,6 @@ ApplicationWindow {
     Material.background: theme.background
     Material.foreground: theme.foreground
 
-    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
-
     // One type scale from the shell's text size, so every screen grows with it.
     readonly property int textSize: theme.textSize
     readonly property int titleSize: Math.round(textSize * 2)
@@ -109,12 +107,8 @@ ApplicationWindow {
         onActivated: packModel.changedOnly = !packModel.changedOnly
     }
 
-    // Right-to-left languages mirror the window; the Translator sets the
-    // application's layout direction.
     Item {
         anchors.fill: parent
-        LayoutMirroring.enabled: win.rightToLeft
-        LayoutMirroring.childrenInherit: true
 
         StackLayout {
             anchors.fill: parent
@@ -146,23 +140,20 @@ ApplicationWindow {
 
         ColumnLayout {
             spacing: 8
-            // A popup is not an Item and doesn't inherit the window's
-            // mirroring, so its content opts in.
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
 
             Repeater {
                 model: [
                     { keys: "P", action: qsTr("Pack this computer") },
                     { keys: "R", action: qsTr("Restore from a package") },
-                    { keys: "Enter", action: qsTr("Run the restore step, or go on to the next") },
-                    { keys: "Space", action: qsTr("Tick or untick the selected line") },
                     { keys: "↑ ↓", action: qsTr("Move through the list") },
+                    { keys: "Space", action: qsTr("Tick or untick the selected line") },
                     { keys: "← →", action: qsTr("Close or open a group") },
                     { keys: "C", action: qsTr("Show everything, or only what changed") },
                     { keys: "S", action: qsTr("Choose where to save the package") },
                     { keys: "E", action: qsTr("Turn encryption on or off") },
                     { keys: "Ctrl+Enter", action: qsTr("Pack") },
+                    { keys: "Enter", action: qsTr("Run the restore step, or go on to the next") },
+                    { keys: "G  T  U  F", action: qsTr("Go on without a snapshot, take settings back, undo, show the files") },
                     { keys: "Esc", action: qsTr("Go back") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
@@ -201,7 +192,6 @@ ApplicationWindow {
         }
 
         Label {
-            LayoutMirroring.enabled: win.rightToLeft
             width: win.textSize * 30
             wrapMode: Text.Wrap
             text: qsTr("Pack again to the same folder today to carry on from the last checked part.")
@@ -209,8 +199,6 @@ ApplicationWindow {
 
         // Escape keeps packing: the answer that loses nothing.
         footer: DialogButtonBox {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             Button {
                 text: qsTr("Keep packing")
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole

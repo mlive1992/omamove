@@ -75,16 +75,22 @@ const QStringList journals{"secrets", "personal", "settings", "plugins-themes", 
 
 RestoreSteps::RestoreSteps(const Config &config, QObject *parent) : QObject(parent), m_config(config)
 {
-    QDir().mkpath(m_config.state);
     // The terminal runs detached, so its script says it's done by leaving a
-    // status file, and the folder's change says so here: no polling.
-    m_watcher = new QFileSystemWatcher({m_config.state}, this);
+    // status file, and the state folder's change says so here: no polling.
+    // The folder is made only once a restore starts.
+    m_watcher = new QFileSystemWatcher(this);
 }
 
 RestoreSteps::~RestoreSteps()
 {
     for (QThread *thread : std::as_const(m_threads))
         thread->wait();
+}
+
+void RestoreSteps::watchState()
+{
+    if (!m_watcher->directories().contains(m_config.state))
+        m_watcher->addPath(m_config.state);
 }
 
 QString RestoreSteps::journal(const QString &name) const
@@ -107,6 +113,8 @@ bool RestoreSteps::start(const QString &index, const QStringList &items, QString
     m_outcomes.clear();
     if (!openPackage(error))
         return false;
+    QDir().mkpath(m_config.state);
+    watchState();
     save();
     return true;
 }
@@ -117,6 +125,7 @@ bool RestoreSteps::resume()
     if (!file.open(QIODevice::ReadOnly))
         return false;
     const QJsonObject session = QJsonDocument::fromJson(file.readAll()).object();
+    watchState();
     m_index = session.value("index").toString();
     m_items.clear();
     for (const QJsonValue &item : session.value("items").toArray())

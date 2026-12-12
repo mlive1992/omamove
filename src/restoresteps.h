@@ -78,6 +78,7 @@ private:
     void runInTerminal(const QString &script, const std::function<void(int code)> &then);
     void finishStep(const Outcome &outcome);
     void save() const;
+    void watchState();
     bool openPackage(QString *error);
     Outcome restoreGroups(const QStringList &groups, const QString &journal);
     QString journal(const QString &name) const;

@@ -123,7 +123,7 @@ Item {
                 ScrollBar.vertical: ScrollBar {}
 
                 Keys.onPressed: event => {
-                    const opens = (event.key === Qt.Key_Right) !== win.rightToLeft
+                    const opens = event.key === Qt.Key_Right
                     if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
                         list.currentIndex = packModel.nextShown(list.currentIndex, event.key === Qt.Key_Down ? 1 : -1)
                     } else if (event.key === Qt.Key_Space) {
@@ -154,6 +154,13 @@ Item {
 
                     readonly property bool group: kind === "group"
                     width: ListView.view.width
+                    // Read out as a tick box with its name; a 🔒 item says why it can't be ticked yet.
+                    Accessible.role: Accessible.CheckBox
+                    Accessible.name: locked ? qsTr("%1, needs encryption").arg(label) : label
+                    Accessible.description: detail
+                    Accessible.checkable: !locked
+                    Accessible.checked: check === 2
+                    Accessible.onToggleAction: packModel.toggle(index)
                     height: shown ? Math.round(win.textSize * (group ? 3 : 2.3)) : 0
                     visible: shown
 

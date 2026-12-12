@@ -59,6 +59,27 @@ Item {
         enabled: restore.active && !undoQuestion.opened
         onActivated: page.primary()
     }
+    // The buttons beside the main one, each on its own key.
+    Shortcut {
+        sequence: "G"
+        enabled: restore.active && page.step === 1 && page.finished && !page.ok
+        onActivated: restore.skipSnapshot()
+    }
+    Shortcut {
+        sequence: "T"
+        enabled: restore.active && page.step === 4 && page.finished && (page.outcome.failed || []).length > 0
+        onActivated: restore.revertSettings()
+    }
+    Shortcut {
+        sequence: "U"
+        enabled: restore.active && page.step === 7 && restore.undone.putBack === undefined && !restore.undone.running
+        onActivated: undoQuestion.open()
+    }
+    Shortcut {
+        sequence: "F"
+        enabled: restore.active && rewrite.visible
+        onActivated: rewrite.open = !rewrite.open
+    }
     Shortcut {
         sequence: "Space"
         enabled: restore.active && !win.typing && rows.count > 0 && !page.finished && !restore.running
@@ -164,6 +185,10 @@ Item {
                     readonly property bool current: index === page.step
                     readonly property bool past: index < page.step
                     Layout.fillWidth: true
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: past ? qsTr("Step %1, %2: done").arg(index + 1).arg(modelData)
+                                   : current ? qsTr("Step %1, %2: current").arg(index + 1).arg(modelData)
+                                   : qsTr("Step %1, %2").arg(index + 1).arg(modelData)
                     spacing: win.textSize * 0.8
 
                     Rectangle {
@@ -253,6 +278,12 @@ Item {
                             readonly property bool editable: !page.finished && !restore.running
                             Layout.fillWidth: true
                             implicitHeight: line.implicitHeight + win.textSize * 0.8
+                            Accessible.role: Accessible.CheckBox
+                            Accessible.name: row.modelData.label
+                            Accessible.description: row.modelData.detail
+                            Accessible.checkable: editable
+                            Accessible.checked: row.modelData.ticked
+                            Accessible.onToggleAction: restore.setTicked(row.modelData.id, !row.modelData.ticked)
                             radius: Math.min(4, theme.radius)
                             color: index === page.currentRow && editable ? theme.colors.selection : "transparent"
 
@@ -394,7 +425,7 @@ Item {
                     }
                     Button {
                         flat: true
-                        text: rewrite.open ? qsTr("Hide the files") : qsTr("Show the files")
+                        text: rewrite.open ? qsTr("Hide the files (F)") : qsTr("Show the files (F)")
                         Material.roundedScale: theme.radius
                         onClicked: rewrite.open = !rewrite.open
                     }
@@ -476,7 +507,7 @@ Item {
                             objectName: "undoButton"
                             visible: restore.undone.putBack === undefined
                             enabled: !restore.undone.running
-                            text: qsTr("Undo restore")
+                            text: qsTr("Undo restore (U)")
                             Material.roundedScale: theme.radius
                             onClicked: undoQuestion.open()
                         }
@@ -512,14 +543,14 @@ Item {
                     }
                     Button {
                         visible: page.step === 1 && page.finished && !page.ok
-                        text: qsTr("Go on without a snapshot")
+                        text: qsTr("Go on without a snapshot (G)")
                         Material.roundedScale: theme.radius
                         onClicked: restore.skipSnapshot()
                     }
                     Button {
                         objectName: "revertButton"
                         visible: page.step === 4 && page.finished && (page.outcome.failed || []).length > 0
-                        text: qsTr("Take these settings back")
+                        text: qsTr("Take these settings back (T)")
                         Material.roundedScale: theme.radius
                         onClicked: restore.revertSettings()
                     }
@@ -561,7 +592,6 @@ Item {
         }
 
         Label {
-            LayoutMirroring.enabled: win.rightToLeft
             width: win.textSize * 32
             wrapMode: Text.Wrap
             text: qsTr("Everything the restore added to your home folder is removed, and the default files it replaced are put back. Files you've changed since are left as they are.")
@@ -569,8 +599,6 @@ Item {
 
         // Escape keeps everything: the answer that loses nothing.
         footer: DialogButtonBox {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             Button {
                 text: qsTr("Keep everything")
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
