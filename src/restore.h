@@ -34,6 +34,7 @@ struct Options {
     QString skel = QStringLiteral("/etc/skel");  // what a new user's home starts with, Omarchy's defaults too
     QStringList items;      // ids of the package's items to restore
     std::function<bool(qint64 done, qint64 total)> progress;  // returning false stops between files
+    std::function<void(const QString &item)> itemDone;          // an item's last file is written, kept or skipped
 };
 
 struct Result {
@@ -61,8 +62,10 @@ UndoResult undo(const QString &journal, const QString &home);
 // Signs that home is already in use (§5.3), translated; empty on a fresh install.
 // packagesBeyond lists packages installed beyond Omarchy's own. In Omarchy
 // Sandbox, ~/Sandbox and the packages it sees from the computer running it
-// aren't signs of use.
-QStringList usedSigns(const QString &home, const QStringList &packagesBeyond, bool sandbox = false);
+// aren't signs of use. Files under a path in ignore (Omamove itself, the package
+// being opened) don't count either: both are expected on the new computer.
+QStringList usedSigns(const QString &home, const QStringList &packagesBeyond, bool sandbox = false,
+                      const QStringList &ignore = {});
 // Whether this is an Omarchy Sandbox guest, which omarchy-sandbox marks with
 // sbuser= on the kernel command line.
 bool inSandbox(const QString &cmdline = QStringLiteral("/proc/cmdline"));

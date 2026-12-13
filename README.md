@@ -30,7 +30,7 @@ cmake --install build --prefix ~/.local
 | `↑` `↓` | Move through the list |
 | `Space` | Tick or untick the selected line |
 | `←` `→` | Close or open a group |
-| `C` | Show everything, or only what changed |
+| `V` | Show or hide a settings file's first lines |
 | `S` | Choose where to save the package; while restoring, skip the rest of a step |
 | `E` | Turn encryption on or off |
 | `Ctrl+Enter` | Pack |
@@ -44,6 +44,19 @@ cmake --install build --prefix ~/.local
 | `Esc` | Go back |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
+
+## Icon in the theme's colors
+
+Omarchy draws its own apps' launcher icons from templates in each icon set, in the current
+theme's colors. Omamove's are in `share/icons/papercraft` and `share/icons/arcade`, meant to join
+Omarchy's sets. Until then, add them to your own sets and redraw the icons:
+
+```bash
+for set in papercraft arcade; do mkdir -p ~/.config/omarchy/icons/$set && cp share/icons/$set/omamove.svg.tpl ~/.config/omarchy/icons/$set/; done
+omarchy-theme-set-icons
+```
+
+The `original` set keeps Omamove's own icon, `share/omamove.svg`.
 
 ## License
 

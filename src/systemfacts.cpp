@@ -1,10 +1,12 @@
 #include "systemfacts.h"
 
+#include <algorithm>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QHash>
 #include <QStandardPaths>
 
@@ -97,24 +99,81 @@ QList<Source> sources(const QString &home, const QString &folder)
     return out;
 }
 
+namespace {
+
+// A .desktop file's [Desktop Entry] keys, read by hand: QSettings would split an Exec line at its commas.
+QHash<QString, QString> desktopKeys(const QString &path)
+{
+    QHash<QString, QString> keys;
+    QFile desktop(path);
+    if (!desktop.open(QIODevice::ReadOnly | QIODevice::Text))
+        return keys;
+    bool inEntry = false;
+    while (!desktop.atEnd()) {
+        const QString line = QString::fromUtf8(desktop.readLine()).trimmed();
+        if (line.startsWith('['))
+            inEntry = line == QLatin1String("[Desktop Entry]");
+        else if (inEntry && line.contains('=') && !keys.contains(line.section('=', 0, 0).trimmed()))
+            keys.insert(line.section('=', 0, 0).trimmed(), line.section('=', 1).trimmed());
+    }
+    return keys;
+}
+
+}
+
+QHash<QString, QString> launcherNames(const QStringList &packages, QSet<QString> *system)
+{
+    QHash<QString, QString> names;
+    // Held back by name too: a firmware or kernel bundle can hold no files of its own.
+    static const QRegularExpression systemName(QStringLiteral("^(linux|nvidia)($|-)|-(firmware|ucode|dkms|driver)$|^(lib32-)?vulkan-"));
+    // A library is a .so right in /usr/lib; one in a folder of its own there is a plugin (PHP, Hyprland), which is offered.
+    static const QRegularExpression library(QStringLiteral("^/usr/lib/[^/]+\\.(so(\\.[0-9.]+)?|a)$|^/usr/lib/python3[^/]*/site-packages/"));
+    static const QStringList systemFolders{"/boot/", "/usr/lib/modules/", "/usr/lib/firmware/", "/usr/src/", "/usr/share/fonts/",
+                                           "/usr/share/fontconfig/", "/etc/fonts/", "/usr/include/", "/usr/lib/pkgconfig/", "/usr/lib32/",
+                                           "/usr/share/vulkan/", "/usr/lib/dri/", "/usr/share/glvnd/", "/usr/share/egl/", "/usr/lib/udev/",
+                                           "/usr/lib/cmake/", "/usr/share/gir-1.0/", "/usr/lib/girepository-1.0/"};
+    // Licences and manuals say nothing either way, so a bundle holding only those (qemu-desktop) is offered.
+    static const QStringList neutralFolders{"/usr/share/licenses/", "/usr/share/doc/", "/usr/share/man/", "/usr/share/info/",
+                                            "/usr/share/locale/"};
+    QSet<QString> offered, systemFiles, otherFiles;
+    if (packages.isEmpty())
+        return names;
+    // One pacman call for all of them: each line is "package path".
+    const QString listing = run(QStringLiteral("pacman"), QStringList{QStringLiteral("-Ql")} + packages);
+    for (const QString &line : listing.split('\n', Qt::SkipEmptyParts)) {
+        const QString package = line.section(' ', 0, 0), path = line.section(' ', 1);
+        if (path.startsWith(QLatin1String("/usr/bin/")) && !path.endsWith('/'))
+            offered.insert(package);
+        if (!path.endsWith('/') && !std::any_of(neutralFolders.cbegin(), neutralFolders.cend(), [&](const QString &f) { return path.startsWith(f); })) {
+            const bool sys = library.match(path).hasMatch()
+                             || std::any_of(systemFolders.cbegin(), systemFolders.cend(), [&](const QString &f) { return path.startsWith(f); });
+            (sys ? systemFiles : otherFiles).insert(package);
+        }
+        // Of several launchers, the one named after the package is the app itself (foot, not foot-server).
+        const bool own = QFileInfo(path).completeBaseName() == package;
+        if ((names.contains(package) && !own) || !path.startsWith(QLatin1String("/usr/share/applications/"))
+            || !path.endsWith(QLatin1String(".desktop")))
+            continue;
+        const QHash<QString, QString> keys = desktopKeys(path);
+        // A hidden entry (a helper, a URL handler) isn't the app itself.
+        if (keys.value("Type") == QLatin1String("Application") && keys.value("NoDisplay") != QLatin1String("true")
+            && !keys.value("Name").isEmpty())
+            names.insert(package, keys.value("Name"));
+    }
+    if (system)
+        for (const QString &package : packages)
+            if (!names.contains(package) && !offered.contains(package)
+                && (systemName.match(package).hasMatch() || (systemFiles.contains(package) && !otherFiles.contains(package))))
+                system->insert(package);
+    return names;
+}
+
 QList<WebApp> webApps(const QString &home)
 {
     QList<WebApp> out;
     const QString launcher = QStringLiteral("omarchy-launch-webapp");
     for (const QFileInfo &file : QDir(home + "/.local/share/applications").entryInfoList({"*.desktop"}, QDir::Files, QDir::Name)) {
-        // Read by hand: QSettings would split an Exec line at its commas.
-        QFile desktop(file.filePath());
-        if (!desktop.open(QIODevice::ReadOnly | QIODevice::Text))
-            continue;
-        QHash<QString, QString> keys;
-        bool inEntry = false;
-        while (!desktop.atEnd()) {
-            const QString line = QString::fromUtf8(desktop.readLine()).trimmed();
-            if (line.startsWith('['))
-                inEntry = line == QLatin1String("[Desktop Entry]");
-            else if (inEntry && line.contains('=') && !keys.contains(line.section('=', 0, 0)))
-                keys.insert(line.section('=', 0, 0).trimmed(), line.section('=', 1).trimmed());
-        }
+        const QHash<QString, QString> keys = desktopKeys(file.filePath());
         // Launchers may quote their arguments, as Omarchy's own Microsoft web apps do.
         const QStringList exec = QProcess::splitCommand(keys.value("Exec"));
         if (exec.size() < 2 || exec.first() != launcher)
@@ -130,13 +189,18 @@ QList<WebApp> webApps(const QString &home)
     return out;
 }
 
-Lists collect(const QString &home, const QString &omarchyPath)
+Lists collect(const QString &home)
 {
     Lists lists;
-    const QSet<QString> omarchy = omarchyPackages(omarchyPath);
-    lists.repo = packagesBeyond(run("pacman", {"-Qqen"}), omarchy);
-    lists.aur = packagesBeyond(run("pacman", {"-Qqem"}), omarchy);
+    // Every package, Omarchy's defaults too: the new computer decides what it already has, so
+    // one a later Omarchy stops installing still comes back.
+    lists.repo = packagesBeyond(run("pacman", {"-Qqen"}), {});
+    lists.aur = packagesBeyond(run("pacman", {"-Qqem"}), {});
     lists.flatpak = packagesBeyond(run("flatpak", {"list", "--app", "--columns=application"}), {});
+    lists.names = launcherNames(lists.repo + lists.aur, &lists.system);
+    for (const QString &line : run("flatpak", {"list", "--app", "--columns=application,name"}).split('\n', Qt::SkipEmptyParts))
+        if (line.contains('\t'))
+            lists.names.insert(line.section('\t', 0, 0).trimmed(), line.section('\t', 1).trimmed());
     lists.webApps = webApps(home);
     lists.plugins = sources(home, ".config/omarchy/plugins");
     lists.themes = sources(home, ".config/omarchy/themes");

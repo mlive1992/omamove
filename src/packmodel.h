@@ -19,7 +19,6 @@ class PackModel : public QAbstractListModel {
     Q_PROPERTY(int itemCount READ itemCount NOTIFY selectionChanged)
     Q_PROPERTY(int lockedCount READ lockedCount NOTIFY selectionChanged)
     Q_PROPERTY(bool encrypted READ encrypted WRITE setEncrypted NOTIFY encryptedChanged)
-    Q_PROPERTY(bool changedOnly READ changedOnly WRITE setChangedOnly NOTIFY changedOnlyChanged)
 
 public:
     enum Role {
@@ -51,6 +50,9 @@ public:
     Q_INVOKABLE void setExpanded(int row, bool expanded);  // a group or app row; items ignore it
     // The next row the list shows from row, going by step (1 or -1), or row itself at the end.
     Q_INVOKABLE int nextShown(int row, int step) const;
+    // The start of one of Omarchy's files a row stands for, to look at before packing it;
+    // empty for every other row.
+    Q_INVOKABLE QString preview(int row) const;
 
     qint64 selectedSize() const;
     int selectedCount() const;
@@ -58,8 +60,6 @@ public:
     int lockedCount() const;
     bool encrypted() const { return m_encrypted; }
     void setEncrypted(bool encrypted);
-    bool changedOnly() const { return m_changedOnly; }
-    void setChangedOnly(bool changedOnly);
 
     // What the writer packs, and the files it stores under report/.
     QList<Scanner::Item> selectedItems() const;
@@ -70,7 +70,6 @@ public:
 signals:
     void selectionChanged();
     void encryptedChanged();
-    void changedOnlyChanged();
 
 private:
     struct Entry {
@@ -78,9 +77,9 @@ private:
         QStringList tags;
         bool selected = false;
         bool secret = false;
-        bool filtered = false;  // left out by "Changed from defaults"
         QString detail;         // shown under the label: "Theme made by hand"
         int count = -1;         // a reinstall list's length, shown as "%Ln to reinstall"
+        QString neededBy;       // the file that loads this one, which ticks it too
         QString reportName;     // a reinstall list or the notes, stored in report/
         QByteArray reportData;
     };
@@ -101,7 +100,8 @@ private:
     void refresh();
 
     QList<Entry> m_entries;
+    QList<QPair<QString, QByteArray>> m_always;  // report files packed whatever is ticked
+    QString m_home;
     QList<Row> m_rows;
     bool m_encrypted = false;
-    bool m_changedOnly = false;
 };

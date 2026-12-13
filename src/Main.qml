@@ -51,6 +51,8 @@ ApplicationWindow {
         : backend.page === "failed" ? qsTr("Failed")
         : machine
     readonly property bool typing: activeFocusItem instanceof TextInput
+    // Esc closes the Choose page's file preview first, before it goes back.
+    property bool previewing: false
 
     function formatSize(bytes) {
         return Qt.locale().formattedDataSize(bytes, bytes >= 1e9 ? 1 : 0, Locale.DataSizeSIFormat)
@@ -59,7 +61,6 @@ ApplicationWindow {
     // Each tag keeps one theme color everywhere it appears.
     function tagColor(kind) {
         switch (kind) {
-        case "changed": return theme.colors.yellow
         case "hardware": return theme.colors.magenta
         case "reinstall": return theme.colors.blue
         case "handmade": return theme.colors.cyan
@@ -71,13 +72,11 @@ ApplicationWindow {
 
     function tagName(kind) {
         switch (kind) {
-        case "changed": return qsTr("changed")
         case "hardware": return qsTr("hardware-specific")
         case "reinstall": return qsTr("reinstall")
         case "handmade": return qsTr("made by hand")
         case "large": return qsTr("large")
-        case "locked": return qsTr("locked")
-        default: return qsTr("note only")
+        default: return qsTr("locked")
         }
     }
 
@@ -102,7 +101,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !help.opened && !quitQuestion.opened
+        enabled: !help.opened && !quitQuestion.opened && !win.previewing
         // A restore can be left only before anything is written.
         onActivated: restore.active ? ((restore.needsPassword || (restore.step === 0 && !restore.running)) && restore.close())
                                     : backend.backToStart()
@@ -121,11 +120,6 @@ ApplicationWindow {
         sequence: "E"
         enabled: backend.page === "choose" && !win.typing
         onActivated: packModel.encrypted = !packModel.encrypted
-    }
-    Shortcut {
-        sequence: "C"
-        enabled: backend.page === "choose" && !win.typing
-        onActivated: packModel.changedOnly = !packModel.changedOnly
     }
 
     ColumnLayout {
@@ -204,7 +198,7 @@ ApplicationWindow {
                     { keys: "↑ ↓", action: qsTr("Move through the list") },
                     { keys: "Space", action: qsTr("Tick or untick the selected line") },
                     { keys: "← →", action: qsTr("Close or open a group") },
-                    { keys: "C", action: qsTr("Show everything, or only what changed") },
+                    { keys: "V", action: qsTr("Show or hide a settings file's first lines") },
                     { keys: "S", action: qsTr("Choose where to save the package") },
                     { keys: "E", action: qsTr("Turn encryption on or off") },
                     { keys: "Ctrl+Enter", action: qsTr("Pack") },

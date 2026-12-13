@@ -16,13 +16,6 @@ QString translated(const QString &text)
     return QCoreApplication::translate("Omamove", text.toUtf8().constData());
 }
 
-// Omarchy ships defaults only for these groups, so only there does "changed"
-// tell the user something (§6.2).
-bool hasDefaults(const QString &group)
-{
-    return group == QLatin1String("omarchy") || group == QLatin1String("apps");
-}
-
 QByteArray lines(const QStringList &list)
 {
     return list.isEmpty() ? QByteArray() : list.join('\n').toUtf8() + '\n';
@@ -35,13 +28,12 @@ PackModel::PackModel(QObject *parent) : QAbstractListModel(parent) {}
 void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject &catalogue,
                             const SystemFacts::Lists &lists, const QString &noted, const QString &home)
 {
+    m_home = home;
     QList<Entry> entries;
     for (const Scanner::Item &item : items) {
         Entry entry;
         entry.item = item;
         entry.secret = item.travel == QLatin1String("secret");
-        if (hasDefaults(item.group) && item.changed)
-            entry.tags << QStringLiteral("changed");
         if (item.hardware)
             entry.tags << QStringLiteral("hardware");
         if (item.large)
@@ -114,18 +106,20 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
     addSources("plugins", lists.plugins, QT_TR_NOOP("Plugins"), QT_TR_NOOP("Plugin made by hand"), ".config/omarchy/plugins");
     addSources("themes", lists.themes, QT_TR_NOOP("Themes"), QT_TR_NOOP("Theme made by hand"), ".config/omarchy/themes");
 
-    if (!noted.isEmpty()) {
-        Entry entry;
-        entry.item.id = QStringLiteral("noted.report");
-        entry.item.group = QStringLiteral("noted");
-        entry.item.label = QT_TR_NOOP("Boot menu, snapshots, fingerprint, disk layout");
-        entry.item.travel = QStringLiteral("copy");
-        entry.tags << QStringLiteral("note");
-        entry.selected = true;
-        entry.reportName = QStringLiteral("not-copied.txt");
-        entry.reportData = noted.toUtf8();
-        entries << entry;
+    // Not choices: what's only written down travels always, and so do the apps' launcher names,
+    // which the restore shows each app by.
+    m_always.clear();
+    if (!noted.isEmpty())
+        m_always << qMakePair(QStringLiteral("not-copied.txt"), noted.toUtf8());
+    QJsonArray apps;
+    for (const QString &package : lists.repo + lists.aur) {
+        QJsonObject app{{"package", package}, {"system", lists.system.contains(package)}};
+        if (lists.names.contains(package))
+            app.insert("name", lists.names.value(package));
+        apps.append(app);
     }
+    if (!apps.isEmpty())
+        m_always << qMakePair(QStringLiteral("apps.json"), QJsonDocument(apps).toJson());
 
     // Rows: each group in the catalogue's order, then its apps and items.
     QList<Row> rows;
@@ -183,13 +177,16 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
             }
         }
     }
+    for (const Entry &entry : std::as_const(entries))
+        for (const QString &id : entry.item.needs)
+            for (Entry &needed : entries)
+                if (needed.item.id == id)
+                    needed.neededBy = entry.item.label;
 
     beginResetModel();
     m_entries = entries;
     m_rows = rows;
     m_encrypted = false;
-    for (Entry &entry : m_entries)
-        entry.filtered = m_changedOnly && hasDefaults(entry.item.group) && !entry.item.changed;
     endResetModel();
     emit selectionChanged();
     emit encryptedChanged();
@@ -203,8 +200,6 @@ int PackModel::rowCount(const QModelIndex &parent) const
 bool PackModel::shown(int row) const
 {
     const Row &r = m_rows[row];
-    if (std::all_of(r.entries.begin(), r.entries.end(), [&](int i) { return m_entries[i].filtered; }))
-        return false;
     for (int up = r.parent; up >= 0; up = m_rows[up].parent)
         if (!m_rows[up].expanded)
             return false;
@@ -221,8 +216,6 @@ QVariant PackModel::data(const QModelIndex &index, int role) const
     QMap<QString, int> tagCounts;
     for (int i : row.entries) {
         const Entry &entry = m_entries[i];
-        if (entry.filtered)
-            continue;
         if (!this->selectable(entry))
             ++locked;
         else
@@ -244,6 +237,12 @@ QVariant PackModel::data(const QModelIndex &index, int role) const
     case DetailRole:
         if (row.kind == QLatin1String("item") && m_entries[row.entry].count >= 0)
             return tr("%Ln to reinstall", nullptr, m_entries[row.entry].count);
+        if (const int differs = row.kind == QLatin1String("item") ? m_entries[row.entry].item.differs : -1; differs >= 0) {
+            QString hint = differs > 0 ? tr("%Ln lines changed", nullptr, differs) : tr("added by you");
+            if (const QString &by = m_entries[row.entry].neededBy; !by.isEmpty())
+                hint = tr("%1, %2").arg(hint, tr("needed by %1").arg(by));
+            return row.detail.isEmpty() ? hint : tr("%1, %2").arg(row.detail, hint);
+        }
         return translated(row.detail);
     case TagsRole: {
         QVariantList tags;
@@ -281,9 +280,17 @@ QHash<int, QByteArray> PackModel::roleNames() const
 
 void PackModel::select(const QList<int> &entries, bool on)
 {
-    for (int i : entries)
-        if (selectable(m_entries[i]) && !m_entries[i].filtered)
-            m_entries[i].selected = on;
+    for (int i : entries) {
+        if (!selectable(m_entries[i]))
+            continue;
+        m_entries[i].selected = on;
+        // A file Hyprland loads from this one comes with it; unticking it alone stays possible.
+        if (on)
+            for (const QString &id : m_entries[i].item.needs)
+                for (Entry &needed : m_entries)
+                    if (needed.item.id == id && selectable(needed))
+                        needed.selected = true;
+    }
 }
 
 void PackModel::toggle(int row)
@@ -293,7 +300,7 @@ void PackModel::toggle(int row)
     const QList<int> &entries = m_rows[row].entries;
     // A locked secret asks for encryption: ticking it turns encryption on.
     if (!m_encrypted && std::any_of(entries.begin(), entries.end(), [&](int i) { return m_entries[i].secret; })
-        && std::none_of(entries.begin(), entries.end(), [&](int i) { return !m_entries[i].secret && !m_entries[i].filtered; })) {
+        && std::none_of(entries.begin(), entries.end(), [&](int i) { return !m_entries[i].secret; })) {
         setEncrypted(true);
         select(entries, true);
         refresh();
@@ -327,11 +334,40 @@ void PackModel::refresh()
     emit selectionChanged();
 }
 
+QString PackModel::preview(int row) const
+{
+    if (row < 0 || row >= m_rows.size() || m_rows[row].kind != QLatin1String("item"))
+        return {};
+    const Scanner::Item &item = m_entries[m_rows[row].entry].item;
+    if (item.differs < 0 || item.paths.size() != 1)
+        return {};
+    // Read only when asked, and only the start: a preview, not the file.
+    QFile file(m_home + '/' + item.paths.first());
+    if (!file.open(QIODevice::ReadOnly))
+        return tr("This file can't be read.");
+    const QByteArray head = file.read(16 * 1024);
+    if (head.contains('\0'))
+        return tr("Not a text file.");
+    const int shown = 40;
+    QStringList lines = QString::fromUtf8(head).split('\n');
+    const bool cut = lines.size() > shown || file.size() > head.size();
+    if (lines.size() > shown)
+        lines.resize(shown);
+    for (QString &line : lines)
+        if (line.size() > 160)
+            line = line.left(160) + QStringLiteral("…");
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+        lines.removeLast();
+    if (cut)
+        lines << QStringLiteral("…");
+    return lines.join('\n');
+}
+
 qint64 PackModel::selectedSize() const
 {
     qint64 size = 0;
     for (const Entry &entry : m_entries)
-        if (entry.selected && !entry.filtered)
+        if (entry.selected)
             size += entry.item.size;
     return size;
 }
@@ -339,7 +375,7 @@ qint64 PackModel::selectedSize() const
 int PackModel::selectedCount() const
 {
     return int(std::count_if(m_entries.begin(), m_entries.end(),
-                             [](const Entry &entry) { return entry.selected && !entry.filtered; }));
+                             [](const Entry &entry) { return entry.selected; }));
 }
 
 int PackModel::lockedCount() const
@@ -360,22 +396,11 @@ void PackModel::setEncrypted(bool encrypted)
     refresh();
 }
 
-void PackModel::setChangedOnly(bool changedOnly)
-{
-    if (changedOnly == m_changedOnly)
-        return;
-    m_changedOnly = changedOnly;
-    for (Entry &entry : m_entries)
-        entry.filtered = changedOnly && hasDefaults(entry.item.group) && !entry.item.changed;
-    emit changedOnlyChanged();
-    refresh();
-}
-
 QList<Scanner::Item> PackModel::selectedItems() const
 {
     QList<Scanner::Item> items;
     for (const Entry &entry : m_entries)
-        if (entry.selected && !entry.filtered && (entry.item.files > 0 || !entry.item.tree.isEmpty()))
+        if (entry.selected && (entry.item.files > 0 || !entry.item.tree.isEmpty()))
             items << entry.item;
     return items;
 }
@@ -388,7 +413,7 @@ QVariantList PackModel::packingGroups() const
             continue;
         for (const int i : row.entries) {
             const Entry &entry = m_entries[i];
-            if (entry.selected && !entry.filtered && (entry.item.files > 0 || !entry.item.tree.isEmpty())) {
+            if (entry.selected && (entry.item.files > 0 || !entry.item.tree.isEmpty())) {
                 groups << QVariantMap{{"group", entry.item.group}, {"label", translated(row.label)}};
                 break;
             }
@@ -399,7 +424,7 @@ QVariantList PackModel::packingGroups() const
 
 QList<QPair<QString, QByteArray>> PackModel::report() const
 {
-    QList<QPair<QString, QByteArray>> files;
+    QList<QPair<QString, QByteArray>> files = m_always;
     for (const Entry &entry : m_entries)
         if (entry.selected && !entry.reportName.isEmpty())
             files << qMakePair(entry.reportName, entry.reportData);

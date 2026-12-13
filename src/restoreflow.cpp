@@ -84,6 +84,7 @@ RestoreFlow::RestoreFlow(FilePicker *picker, const QString &home, const QString 
     : QObject(parent), m_picker(picker), m_steps(configFor(home, omarchyPath, skel))
 {
     m_state = configFor(home, omarchyPath, skel).state;
+    m_home = configFor(home, omarchyPath, skel).home;
     if (m_picker)
         connect(m_picker, &FilePicker::openSelected, this, [this](const QUrl &url) { openPath(url.toLocalFile()); });
     connect(&m_steps, &RestoreSteps::stepFinished, this, &RestoreFlow::changed);
@@ -91,6 +92,10 @@ RestoreFlow::RestoreFlow(FilePicker *picker, const QString &home, const QString 
     connect(&m_steps, &RestoreSteps::progress, this, [this](qint64 done, qint64 total) {
         m_done = done;
         m_total = total;
+        emit progressChanged();
+    });
+    connect(&m_steps, &RestoreSteps::itemDone, this, [this](const QString &item) {
+        m_doneItems << item;
         emit progressChanged();
     });
 }
@@ -194,6 +199,8 @@ void RestoreFlow::openPath(const QString &path)
 
 void RestoreFlow::begin(const QString &path, const QByteArray &identity)
 {
+    m_present.clear();
+    m_presentStep = -1;
     QString error;
     if (!m_steps.start(path, {}, &error, identity)) {
         m_active = false;
@@ -202,14 +209,21 @@ void RestoreFlow::begin(const QString &path, const QByteArray &identity)
         return;
     }
     // Everything the package holds starts ticked, except what was made for the
-    // old computer's hardware, such as its monitors (§5.2).
+    // old computer's hardware, such as its monitors (§5.2), and sign-ins: an
+    // agent's token or a browser's cookies are safer signed into again, so
+    // they come back only when ticked. Keys and the keyring are in Secrets' own group.
     const PackageReader::Package package = m_steps.package();
     QStringList items;
     for (const QJsonValue &value : package.manifest.value("items").toArray()) {
         const QJsonObject item = value.toObject();
-        if (!item.value("hardware").toBool())
+        const bool signIn = item.value("travel").toString() == QLatin1String("secret")
+                            && item.value("group").toString() != QLatin1String("secrets");
+        if (!item.value("hardware").toBool() && !signIn)
             items << item.value("id").toString();
     }
+    for (const RestoreSteps::Choice &choice : RestoreSteps::installChoices(package))
+        if (!choice.id.startsWith(QLatin1String("tools:")))
+            items << choice.id;
     for (const List &list : lists)
         if (listCount(package, list.file) > 0 && !items.contains(QLatin1String(list.id)))
             items << QLatin1String(list.id);
@@ -222,6 +236,8 @@ void RestoreFlow::begin(const QString &path, const QByteArray &identity)
 
 void RestoreFlow::resume()
 {
+    m_present.clear();
+    m_presentStep = -1;
     if (m_active)
         return;
     const QString index = m_steps.sessionIndex();
@@ -282,6 +298,7 @@ void RestoreFlow::unlock(const QString &password)
 void RestoreFlow::run()
 {
     m_done = m_total = 0;
+    m_doneItems.clear();
     emit progressChanged();
     m_steps.run();
     emit changed();
@@ -313,6 +330,13 @@ void RestoreFlow::next()
     runIfNothingToChoose();
 }
 
+void RestoreFlow::restoreAnyway()
+{
+    m_steps.restoreAnyway();
+    emit changed();
+    runIfNothingToChoose();
+}
+
 void RestoreFlow::skipSnapshot()
 {
     m_steps.skipSnapshot();
@@ -322,6 +346,19 @@ void RestoreFlow::skipSnapshot()
 
 void RestoreFlow::runIfNothingToChoose()
 {
+    // Reaching Apps or Plugins & themes: what this computer already has isn't offered, whatever its
+    // Omarchy installs by default, so it's unticked here and listed under one row of its own.
+    const int current = m_steps.step();
+    if ((current == RestoreSteps::Apps || current == RestoreSteps::PluginsThemes) && m_presentStep != current
+        && !m_steps.outcome(m_steps.step()).finished) {
+        // shortcut: pacman -Qq and flatpak list run on the GUI thread, a fraction of a second; move them to a worker if that shows.
+        m_present = RestoreSteps::presentChoices(m_steps.package(), m_home);
+        m_presentStep = current;
+        QStringList items = m_steps.items();
+        items.removeIf([&](const QString &id) { return m_present.contains(id); });
+        m_steps.setItems(items);
+        emit changed();
+    }
     // A step with nothing to tick has nothing to wait for, except the snapshot,
     // which asks for the password and so starts when the user says.
     const int step = m_steps.step();
@@ -338,10 +375,28 @@ void RestoreFlow::revertSettings()
 
 void RestoreFlow::setTicked(const QString &id, bool ticked)
 {
-    QStringList items = m_steps.items();
-    items.removeAll(id);
+    // What's here already has nothing to tick.
+    if (id.startsWith(QLatin1String("here:")) || m_present.contains(id))
+        return;
+    QStringList ids{id};
+    if (id.startsWith(QLatin1String("tools:"))) {
+        ids.clear();
+        for (const RestoreSteps::Choice &choice : RestoreSteps::installChoices(m_steps.package()))
+            if (choice.parent == id && !m_present.contains(choice.id))
+                ids << choice.id;
+    }
+    // A Hyprland file ticks the user's own files it loads, which the new install has no copy of.
     if (ticked)
-        items << id;
+        for (const QJsonValue &value : m_steps.package().manifest.value("items").toArray())
+            if (value.toObject().value("id").toString() == id)
+                for (const QJsonValue &needed : value.toObject().value("needs").toArray())
+                    ids << needed.toString();
+    QStringList items = m_steps.items();
+    for (const QString &each : std::as_const(ids)) {
+        items.removeAll(each);
+        if (ticked)
+            items << each;
+    }
     m_steps.setItems(items);
     emit changed();
 }
@@ -370,6 +425,8 @@ void RestoreFlow::close()
     // Leaving is only offered before anything was written, or once it's all undone.
     if (m_steps.running() || m_unlocking)
         return;
+    m_present.clear();
+    m_presentStep = -1;
     if (!m_lockedIndex.isEmpty()) {
         m_lockedIndex.clear();
         m_active = false;
@@ -419,7 +476,7 @@ QVariantList RestoreFlow::outcomes() const
         for (const Restore::Skip &skip : o.skipped)
             skipped << skip.path + QStringLiteral(": ") + skip.reason;
         list << QVariantMap{{"finished", o.finished}, {"ok", o.ok}, {"error", o.error}, {"notes", o.notes},
-                            {"failed", o.failed}, {"skipped", skipped}, {"written", o.written}};
+                            {"failed", o.failed}, {"missingIds", o.missingIds}, {"inUse", o.inUse}, {"skipped", skipped}, {"written", o.written}};
     }
     return list;
 }
@@ -430,8 +487,10 @@ QVariantList RestoreFlow::checklist() const
     const QStringList ticked = m_steps.items();
     const int step = m_steps.step();
     QVariantList rows;
+    // What this computer already has goes under one closed row at the end, nothing to tick.
+    const QString hereId = QStringLiteral("here:%1").arg(step);
+    QVariantList here;
     for (const List &list : lists) {
-        const int count = listCount(package, list.file);
         // Plugins run code in the shell, so each one is a row of its own, unticked until the user ticks it.
         if (list.step == step && QLatin1String(list.id) == QLatin1String("reinstall.plugins")) {
             for (const auto &[name, data] : package.report) {
@@ -442,18 +501,48 @@ QVariantList RestoreFlow::checklist() const
                     if (plugin.value("kind").toString() != QLatin1String("git"))
                         continue;
                     const QString id = QStringLiteral("plugin:") + plugin.value("name").toString();
-                    rows << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()},
-                                        {"detail", plugin.value("url").toString()}, {"hardware", false},
-                                        {"ticked", ticked.contains(id)}};
+                    if (m_present.contains(id))
+                        here << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()}, {"detail", QString()}, {"hardware", false}, {"here", true}, {"parent", hereId}};
+                    else
+                        rows << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()},
+                                            {"detail", plugin.value("url").toString()}, {"hardware", false},
+                                            {"ticked", ticked.contains(id)}};
                 }
             }
             continue;
         }
-        if (list.step == step && count > 0)
-            rows << QVariantMap{{"id", QLatin1String(list.id)}, {"label", QCoreApplication::translate("Omamove", list.label)},
-                                {"detail", tr("(%Ln listed)", nullptr, count)}, {"hardware", false},
-                                {"ticked", ticked.contains(QLatin1String(list.id))}};
     }
+    // Each app, web app and git theme on its own row; command-line tools sit under one row per source,
+    // which is ticked when all of them are and half-ticked when some are.
+    const QList<RestoreSteps::Choice> choices = RestoreSteps::installChoices(package);
+    for (const RestoreSteps::Choice &choice : choices) {
+        if (choice.step != step)
+            continue;
+        if (m_present.contains(choice.id)) {
+            here << QVariantMap{{"id", choice.id}, {"label", choice.label}, {"detail", QString()}, {"hardware", false}, {"here", true}, {"parent", hereId}};
+            continue;
+        }
+        bool on = ticked.contains(choice.id), partial = false, group = choice.id.startsWith(QLatin1String("tools:"));
+        if (group) {
+            int all = 0, some = 0;
+            for (const RestoreSteps::Choice &tool : choices)
+                if (tool.parent == choice.id && !m_present.contains(tool.id)) {
+                    ++all;
+                    some += ticked.contains(tool.id);
+                }
+            if (all == 0)
+                continue;  // every tool is here already
+            on = some == all;
+            partial = some > 0 && some < all;
+        }
+        rows << QVariantMap{{"id", choice.id}, {"label", choice.label}, {"detail", choice.detail}, {"hardware", false},
+                            {"ticked", on}, {"partial", partial}, {"parent", choice.parent}, {"group", group}};
+    }
+    if (!here.isEmpty())
+        rows << QVariantMap{{"id", hereId}, {"label", tr("Already on this computer")},
+                            {"detail", tr("%Ln already here", nullptr, int(here.size()))},
+                            {"group", true}, {"here", true}, {"hardware", false}}
+             << here;
     for (const QJsonValue &value : package.manifest.value("items").toArray()) {
         const QJsonObject item = value.toObject();
         const QString id = item.value("id").toString();
@@ -461,8 +550,17 @@ QVariantList RestoreFlow::checklist() const
         if (stepOf(item) != step || id == QLatin1String("reinstall.webapps"))
             continue;
         const QString app = item.value("app").toString(), label = QCoreApplication::translate("Omamove", item.value("label").toString().toUtf8().constData());
+        // One of Omarchy's files says how much the user changed in it.
+        QString detail = app.isEmpty() ? QString() : label;
+        if (const int differs = item.value("differs").toInt(-1); differs >= 0) {
+            QString hint = differs > 0 ? tr("%Ln lines changed", nullptr, differs) : tr("added by you");
+            for (const QJsonValue &other : package.manifest.value("items").toArray())
+                if (other.toObject().value("needs").toArray().contains(QJsonValue(id)))
+                    hint = tr("%1, %2").arg(hint, tr("needed by %1").arg(other.toObject().value("label").toString()));
+            detail = detail.isEmpty() ? hint : tr("%1, %2").arg(detail, hint);
+        }
         rows << QVariantMap{{"id", id}, {"label", app.isEmpty() ? (label.isEmpty() ? id : label) : app},
-                            {"detail", app.isEmpty() ? QString() : label}, {"hardware", item.value("hardware").toBool()},
+                            {"detail", detail}, {"hardware", item.value("hardware").toBool()},
                             {"ticked", ticked.contains(id)}};
     }
     return rows;

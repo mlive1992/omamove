@@ -39,5 +39,15 @@ set_tests_properties(omamove_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscr
 include(GNUInstallDirs)
 install(TARGETS omamove RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/omamove.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES share/omamove.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+# Where Omarchy has already linked its theme-colored drawing of the icon (an install into
+# ~/.local, see the README), copying over it would write through the link, so it's left alone.
+install(CODE "
+  set(icon \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps/omamove.svg\")
+  if(IS_SYMLINK \"\${icon}\")
+    message(STATUS \"Kept: \${icon} (Omarchy's themed icon)\")
+  else()
+    file(INSTALL \"${CMAKE_CURRENT_SOURCE_DIR}/share/omamove.svg\"
+         DESTINATION \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps\")
+  endif()
+")
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/omamove)

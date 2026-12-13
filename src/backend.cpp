@@ -167,7 +167,7 @@ void Backend::scan()
     runWorker([this, home = m_home, omarchyPath = m_omarchyPath] {
         const QJsonObject catalogue = Scanner::loadCatalogue();
         const QList<Scanner::Item> items = Scanner::scan(catalogue, home, omarchyPath + QStringLiteral("/config"));
-        const SystemFacts::Lists lists = SystemFacts::collect(home, omarchyPath);
+        const SystemFacts::Lists lists = SystemFacts::collect(home);
         const QString noted = SystemFacts::notedReport(catalogue.value("notes").toArray());
         QMetaObject::invokeMethod(this, [this, items, catalogue, lists, noted, home] {
             m_model.setContents(items, catalogue, lists, noted, home);
@@ -229,6 +229,12 @@ void Backend::pack()
                       {"theme", [this] {
                            QFile name(m_home + QStringLiteral("/.local/state/omarchy/current/theme.name"));
                            return name.open(QIODevice::ReadOnly) ? QString::fromUtf8(name.readAll()).trimmed() : QString();
+                       }()},
+                      // The icon set in use, picked again with the theme; Omarchy's default when none was picked.
+                      {"iconSet", [this] {
+                           QFile name(m_home + QStringLiteral("/.local/state/omarchy/current/icons.name"));
+                           const QString set = name.open(QIODevice::ReadOnly) ? QString::fromUtf8(name.readAll()).trimmed() : QString();
+                           return set.isEmpty() ? QStringLiteral("papercraft") : set;
                        }()},
                       {"hostname", QSysInfo::machineHostName()},
                       {"created", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}};

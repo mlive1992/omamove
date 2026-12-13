@@ -18,6 +18,29 @@ Item {
     readonly property bool runsCommands: step === 1 || step === 2 || step === 3
     readonly property bool canSkip: restore.running && step > 0 && step < 7
     property int currentRow: 0
+    // Command-line tools rows the user opened, by id; their tools show below them.
+    property var opened: ({})
+    readonly property var shownRows: restore.checklist.filter(r => !r.parent || page.opened[r.parent])
+    // Rows that open to show others: a source's tools, and what's on this computer already.
+    readonly property bool hasTools: restore.checklist.some(r => r.group === true)
+    // The list scrolls to keep the keyboard's row in view.
+    onCurrentRowChanged: Qt.callLater(page.showCurrentRow)
+    function showCurrentRow() {
+        const row = rows.itemAt(page.currentRow)
+        const flick = scroll.contentItem as Flickable
+        if (!row || !flick)
+            return
+        const top = row.mapToItem(flick.contentItem, 0, 0).y
+        if (top < flick.contentY)
+            flick.contentY = top
+        else if (top + row.height > flick.contentY + flick.height)
+            flick.contentY = top + row.height - flick.height
+    }
+    function setOpened(id, on) {
+        const next = Object.assign({}, page.opened)
+        next[id] = on
+        page.opened = next
+    }
     property bool details: false
 
     readonly property var titles: [qsTr("Open & check"), qsTr("Safety snapshot"), qsTr("Apps"),
@@ -75,8 +98,9 @@ Item {
     // The buttons beside the main one, each on its own key.
     Shortcut {
         sequence: "G"
-        enabled: restore.active && !win.typing && page.step === 1 && page.finished && !page.ok
-        onActivated: restore.skipSnapshot()
+        enabled: restore.active && !win.typing && page.step <= 1 && page.finished && !page.ok
+                 && (page.step === 1 || page.outcome.inUse === true)
+        onActivated: page.step === 0 ? restore.restoreAnyway() : restore.skipSnapshot()
     }
     Shortcut {
         sequence: "T"
@@ -112,8 +136,30 @@ Item {
         sequence: "Space"
         enabled: restore.active && !win.typing && rows.count > 0 && !page.finished && !restore.running
         onActivated: {
-            const row = restore.checklist[page.currentRow]
+            const row = page.shownRows[page.currentRow]
             restore.setTicked(row.id, !row.ticked)
+        }
+    }
+    // Right opens a tools row, Left closes it, from the row or one of its tools.
+    Shortcut {
+        sequence: "Right"
+        enabled: restore.active && !win.typing && rows.count > 0
+        onActivated: {
+            const row = page.shownRows[page.currentRow]
+            if (row && row.group)
+                page.setOpened(row.id, true)
+        }
+    }
+    Shortcut {
+        sequence: "Left"
+        enabled: restore.active && !win.typing && rows.count > 0
+        onActivated: {
+            const row = page.shownRows[page.currentRow]
+            const tools = row && (row.parent || (row.group ? row.id : ""))
+            if (!tools)
+                return
+            page.currentRow = page.shownRows.findIndex(r => r.id === tools)
+            page.setOpened(tools, false)
         }
     }
     Shortcut {
@@ -126,7 +172,7 @@ Item {
         enabled: restore.active && rows.count > 0
         onActivated: page.currentRow = Math.max(0, page.currentRow - 1)
     }
-    onStepChanged: { currentRow = 0; page.details = false }
+    onStepChanged: { currentRow = 0; page.details = false; page.opened = {} }
 
     // A heading, then lines, each marked: ✓ fine, ✗ failed, ! worth a look, – skipped.
     component Lines: ColumnLayout {
@@ -326,9 +372,10 @@ Item {
                 contentWidth: availableWidth
 
                 ColumnLayout {
-                    x: win.gap * 1.2
-                    y: win.gap * 1.2
+                    // A readable column, centred beside the steps when the window is wider than it.
                     width: Math.min(scroll.availableWidth - win.gap * 2.4, win.textSize * 64)
+                    x: Math.round((scroll.availableWidth - width) / 2)
+                    y: win.gap * 1.2
                     spacing: win.gap * 0.7
 
                     Label {
@@ -448,19 +495,30 @@ Item {
                             Repeater {
                                 id: rows
                                 objectName: "checklist"
-                                model: restore.checklist
+                                model: page.shownRows
+                                // Steps that copy files go item by item: the first unfinished row is the one under way.
+                                readonly property bool byItem: page.step >= 4 && page.step <= 6 && restore.running
+                                readonly property string working: {
+                                    for (const r of restore.checklist)
+                                        if (r.ticked && !restore.doneItems.includes(r.id))
+                                            return r.id
+                                    return ""
+                                }
                                 delegate: Rectangle {
                                     id: row
                                     required property var modelData
                                     required property int index
                                     readonly property bool editable: !page.finished && !restore.running
+                                    readonly property bool tools: row.modelData.group === true
+                                    // What's here already has nothing to tick; its row only opens and closes.
+                                    readonly property bool here: row.modelData.here === true
                                     Layout.fillWidth: true
                                     implicitHeight: line.implicitHeight + win.textSize * 1.1
                                     Accessible.role: Accessible.CheckBox
                                     Accessible.name: row.modelData.label
                                     Accessible.description: row.modelData.detail
-                                    Accessible.checkable: editable
-                                    Accessible.checked: row.modelData.ticked
+                                    Accessible.checkable: editable && !here
+                                    Accessible.checked: row.modelData.ticked === true
                                     Accessible.onToggleAction: restore.setTicked(row.modelData.id, !row.modelData.ticked)
                                     color: index === page.currentRow && editable ? theme.colors.selection : "transparent"
 
@@ -473,41 +531,76 @@ Item {
                                     RowLayout {
                                         id: line
                                         anchors.fill: parent
-                                        anchors.leftMargin: win.textSize * 0.8
+                                        // A tool sits in from its row, so the two levels read at a glance.
+                                        anchors.leftMargin: win.textSize * (row.modelData.parent ? 3.4 : 0.8)
                                         anchors.rightMargin: win.textSize * 0.8
                                         spacing: win.textSize * 0.8
+                                        Item {
+                                            visible: page.hasTools && !row.modelData.parent
+                                            Layout.preferredWidth: win.textSize
+                                            Layout.preferredHeight: win.textSize
+                                            Chevron {
+                                                anchors.fill: parent
+                                                visible: row.tools
+                                                open: !!page.opened[row.modelData.id]
+                                            }
+                                            TapHandler {
+                                                enabled: row.tools
+                                                onTapped: page.setOpened(row.modelData.id, !page.opened[row.modelData.id])
+                                            }
+                                        }
                                         TickBox {
-                                            check: row.modelData.ticked ? 2 : 0
-                                            opacity: row.editable ? 1 : 0.6
+                                            check: row.modelData.ticked ? 2 : row.modelData.partial ? 1 : 0
+                                            opacity: row.here ? 0 : row.editable ? 1 : 0.6
                                         }
                                         Label {
                                             Layout.fillWidth: true
                                             text: row.modelData.label
-                                            font.weight: Font.DemiBold
+                                            font.weight: row.modelData.parent ? Font.Normal : Font.DemiBold
                                             wrapMode: Text.Wrap
                                         }
                                         TagPill {
-                                            visible: row.modelData.hardware
+                                            visible: row.modelData.hardware === true
                                             kind: "hardware"
                                         }
                                         Label {
+                                            // Once the step is over, each ticked row says whether it arrived.
+                                            // A tools row missed when one of its tools did.
+                                            readonly property bool missed: page.finished && (page.outcome.missingIds || []).some(
+                                                id => id === row.modelData.id || restore.checklist.some(r => r.id === id && r.parent === row.modelData.id))
+                                            readonly property bool arrived: page.finished && row.modelData.ticked === true && !missed
                                             Layout.maximumWidth: line.width * 0.5
                                             horizontalAlignment: Text.AlignRight
-                                            text: !row.modelData.ticked ? qsTr("not ticked")
-                                                : page.finished ? qsTr("done")
+                                            text: row.here ? (row.tools ? row.modelData.detail : qsTr("already here"))
+                                                : !row.modelData.ticked && !row.modelData.partial ? qsTr("not ticked")
+                                                : missed ? "! " + qsTr("not added")
+                                                : arrived && /^(app|tools):/.test(row.modelData.id) ? "✓ " + qsTr("installed")
+                                                : arrived && /^(webapp|theme|plugin):/.test(row.modelData.id) ? "✓ " + qsTr("added")
+                                                : page.finished ? "✓ " + qsTr("done")
+                                                : rows.byItem ? (restore.doneItems.includes(row.modelData.id) ? "✓ " + qsTr("done")
+                                                                 : row.modelData.id === rows.working ? qsTr("under way")
+                                                                 : qsTr("waiting"))
                                                 : restore.running ? qsTr("under way")
                                                 : row.modelData.detail
-                                            color: win.dim
+                                            color: missed ? theme.colors.yellow
+                                                 : text.startsWith("✓") && row.modelData.ticked ? theme.colors.green
+                                                 : win.dim
                                             wrapMode: Text.Wrap
                                         }
                                     }
                                     MouseArea {
                                         anchors.fill: parent
-                                        enabled: row.editable
+                                        // A group opens any time, to look at; ticking waits until the step runs.
+                                        enabled: row.editable || row.tools
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
+                                        onClicked: mouse => {
                                             page.currentRow = row.index
-                                            restore.setTicked(row.modelData.id, !row.modelData.ticked)
+                                            // The chevron opens or closes; anywhere else ticks.
+                                            const chevronEnd = line.anchors.leftMargin + win.textSize * 1.4
+                                            if (row.tools && (row.here || !row.editable || (LayoutMirroring.enabled ? mouse.x > row.width - chevronEnd : mouse.x < chevronEnd)))
+                                                page.setOpened(row.modelData.id, !page.opened[row.modelData.id])
+                                            else if (!row.here && row.editable)
+                                                restore.setTicked(row.modelData.id, !row.modelData.ticked)
                                         }
                                     }
                                 }
@@ -525,9 +618,13 @@ Item {
                                         height: 1
                                         color: win.rule
                                     }
+                                    // All three start on the first line's top, so a wrapped message keeps them in line.
                                     RowLayout {
                                         id: failedLine
-                                        anchors.fill: parent
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.topMargin: win.textSize * 0.45
                                         anchors.leftMargin: win.textSize * 2.6
                                         anchors.rightMargin: win.textSize * 0.8
                                         spacing: win.textSize * 0.6
@@ -538,6 +635,7 @@ Item {
                                         }
                                         Label {
                                             Layout.fillWidth: true
+                                            Layout.alignment: Qt.AlignTop
                                             text: modelData
                                             color: theme.colors.red
                                             wrapMode: Text.Wrap
@@ -671,7 +769,8 @@ Item {
                         Layout.fillWidth: true
                         visible: page.finished && !page.ok && page.step < 7
                         text: page.outcome.error || ""
-                        color: theme.colors.red
+                        // In use is a warning the user can go past, not a failure.
+                        color: page.outcome.inUse ? theme.colors.yellow : theme.colors.red
                         wrapMode: Text.Wrap
                     }
                     Lines {
@@ -683,12 +782,12 @@ Item {
                     Lines {
                         // With a checklist, what failed is listed inside its frame.
                         shown: page.finished && page.step < 7 && (rows.count === 0 || page.step === 0)
-                        heading: page.step === 0 ? qsTr("What shows this computer is in use:")
+                        heading: page.step === 0 ? qsTr("Already on this computer:")
                                : page.step === 4 ? qsTr("New errors:")
                                : qsTr("Skipped:")
                         items: page.outcome.failed || []
-                        mark: "✗"
-                        markColor: theme.colors.red
+                        mark: page.outcome.inUse ? "!" : "✗"
+                        markColor: page.outcome.inUse ? theme.colors.yellow : theme.colors.red
                     }
                     Lines {
                         shown: page.finished && page.step < 7
@@ -709,6 +808,11 @@ Item {
                             delegate: Fact {
                                 required property int modelData
                                 readonly property var o: restore.outcomes[modelData] || ({})
+                                // Apps and plugins are counted by the ticked rows that arrived.
+                                readonly property string prefix: modelData === 2 ? "app:|webapp:" : modelData === 3 ? "theme:|plugin:" : ""
+                                readonly property int arrived: prefix === "" ? 0
+                                    : restore.items.filter(id => prefix.split("|").some(p => id.startsWith(p))
+                                                                 && !(o.missingIds || []).includes(id)).length
                                 // Secrets with no encryption had nothing to do: skipped, not a warning.
                                 readonly property bool skipped: modelData === 6 && !page.facts.encrypted
                                 readonly property bool trouble: !skipped && (o.failed || []).length > 0
@@ -716,15 +820,19 @@ Item {
                                 name: page.titles[modelData]
                                 nameTone: skipped ? win.dim : trouble ? theme.colors.yellow : theme.colors.green
                                 tone: win.dim
+                                readonly property string counted: modelData === 2 ? qsTr("%Ln apps installed", "", arrived)
+                                                                : qsTr("%Ln added", "", arrived)
                                 value: skipped ? qsTr("skipped (package not encrypted)")
-                                    : (o.failed || []).length > 0 ? qsTr("%Ln things couldn't be done", "", o.failed.length)
+                                    : prefix !== "" && trouble ? qsTr("%1; %2").arg(counted).arg(qsTr("%Ln things couldn't be done", "", o.failed.length))
+                                    : prefix !== "" ? counted
+                                    : trouble ? qsTr("%Ln things couldn't be done", "", o.failed.length)
                                     : o.written > 0 && (o.skipped || []).length > 0
                                     ? qsTr("%1 files written; %2 already here were kept")
                                           .arg(o.written.toLocaleString(Qt.locale(), 'f', 0))
                                           .arg(o.skipped.length.toLocaleString(Qt.locale(), 'f', 0))
                                     : o.written > 0 ? qsTr("%Ln files written", "", o.written)
                                     : (o.notes || []).length > 0 ? o.notes[o.notes.length - 1]
-                                    : qsTr("done")
+                                    : qsTr("nothing to restore")
                             }
                         }
                         Fact {
@@ -788,11 +896,13 @@ Item {
             }
 
             ColumnLayout {
+                id: passwordPanel
                 objectName: "passwordPanel"
                 spacing: win.gap * 0.7
 
                 ColumnLayout {
-                    Layout.leftMargin: win.gap * 1.2
+                    // Where the steps' column starts, so the screen doesn't shift once it opens.
+                    Layout.leftMargin: Math.max(win.gap * 1.2, Math.round((passwordPanel.width - win.textSize * 64) / 2))
                     Layout.topMargin: win.gap * 1.2
                     Layout.maximumWidth: win.textSize * 44
                     spacing: win.gap * 0.7
@@ -852,7 +962,8 @@ Item {
                 }
             }
             Button {
-                visible: !restore.needsPassword && page.step === 0 && !restore.running
+                // When the check didn't pass, the main button closes already.
+                visible: !restore.needsPassword && page.step === 0 && !restore.running && !(page.finished && !page.ok)
                 text: qsTr("Close this package")
                 Material.roundedScale: theme.radius
                 onClicked: restore.close()
@@ -863,6 +974,13 @@ Item {
                 text: qsTr("Skip the rest of this step (S)")
                 Material.roundedScale: theme.radius
                 onClicked: restore.skipRest()
+            }
+            Button {
+                objectName: "restoreAnywayButton"
+                visible: page.step === 0 && page.finished && !page.ok && page.outcome.inUse === true && !restore.running
+                text: qsTr("Restore anyway (G)")
+                Material.roundedScale: theme.radius
+                onClicked: restore.restoreAnyway()
             }
             Button {
                 visible: page.step === 1 && page.finished && !page.ok && !restore.running

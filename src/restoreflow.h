@@ -25,6 +25,7 @@ class RestoreFlow : public QObject {
     Q_PROPERTY(QVariantMap packageFacts READ packageFacts NOTIFY changed)
     Q_PROPERTY(QVariantList outcomes READ outcomes NOTIFY changed)
     Q_PROPERTY(QVariantList checklist READ checklist NOTIFY changed)
+    Q_PROPERTY(QStringList items READ items NOTIFY changed)
     Q_PROPERTY(QVariantMap preview READ preview NOTIFY changed)
     Q_PROPERTY(QVariantMap undone READ undone NOTIFY changed)
     // An encrypted package waiting for its password (sketch screen 4b).
@@ -39,6 +40,8 @@ class RestoreFlow : public QObject {
     Q_PROPERTY(QString log READ log NOTIFY logChanged)
     Q_PROPERTY(qint64 done READ done NOTIFY progressChanged)
     Q_PROPERTY(qint64 total READ total NOTIFY progressChanged)
+    // The running step's items whose files are all dealt with, for its checklist.
+    Q_PROPERTY(QStringList doneItems READ doneItems NOTIFY progressChanged)
 
 public:
     // home and omarchyPath default to this user's and $OMARCHY_PATH; tests pass their own.
@@ -69,6 +72,8 @@ public:
     QString log() const { return m_steps.log(); }
     qint64 done() const { return m_done; }
     qint64 total() const { return m_total; }
+    QStringList doneItems() const { return m_doneItems; }
+    QStringList items() const { return m_steps.items(); }  // what is ticked
 
     Q_INVOKABLE void open();                       // asks for a package with the file picker
     Q_INVOKABLE void openPath(const QString &path);
@@ -79,6 +84,7 @@ public:
     Q_INVOKABLE void giveSudoPassword(const QString &password);
     Q_INVOKABLE void next();
     Q_INVOKABLE void skipSnapshot();
+    Q_INVOKABLE void restoreAnyway();
     Q_INVOKABLE void revertSettings();
     Q_INVOKABLE void setTicked(const QString &id, bool ticked);
     Q_INVOKABLE void undo();
@@ -108,4 +114,9 @@ private:
     bool m_sudoChecking = false;
     QString m_sudoError;
     qint64 m_done = 0, m_total = 0;
+    QStringList m_doneItems;
+    // What this computer already has, looked at once on reaching Apps and on reaching Plugins & themes.
+    QSet<QString> m_present;
+    QString m_home;
+    int m_presentStep = -1;
 };

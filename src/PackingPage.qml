@@ -93,9 +93,10 @@ Item {
             contentWidth: availableWidth
 
             ColumnLayout {
-                x: win.gap * 1.6
-                y: win.gap * 1.4
+                // A readable column, centred when the window is wider than it.
                 width: Math.min(scroll.availableWidth - win.gap * 3.2, win.textSize * 78)
+                x: Math.round((scroll.availableWidth - width) / 2)
+                y: win.gap * 1.4
                 spacing: win.gap * 0.8
 
                 Label {

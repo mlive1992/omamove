@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonArray>
 #include <QList>
 #include <QSet>
@@ -28,6 +29,9 @@ struct WebApp {
 
 struct Lists {
     QStringList repo, aur, flatpak;
+    QHash<QString, QString> names;  // package or Flatpak id to its app launcher name; tools have none
+    // Packages held back on restore: kernels, firmware, microcode, drivers, fonts and libraries.
+    QSet<QString> system;
     QList<WebApp> webApps;
     QList<Source> plugins, themes;
 };
@@ -38,7 +42,11 @@ QSet<QString> omarchyPackages(const QString &omarchyPath);
 QStringList packagesBeyond(const QString &listing, const QSet<QString> &omarchy);
 QList<Source> sources(const QString &home, const QString &folder);
 QList<WebApp> webApps(const QString &home);
-Lists collect(const QString &home, const QString &omarchyPath);
+// The launcher name of each package that has one, from its .desktop file in /usr/share/applications.
+// Each package's app-launcher name, for those that have one; and, in system, the packages
+// that are neither an app nor a command and hold only kernel, firmware, driver, font or library files.
+QHash<QString, QString> launcherNames(const QStringList &packages, QSet<QString> *system = nullptr);
+Lists collect(const QString &home);
 
 // Runs each catalogue note's command and writes what it said, as plain text.
 QString notedReport(const QJsonArray &notes);

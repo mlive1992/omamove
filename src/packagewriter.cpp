@@ -269,8 +269,13 @@ State stateFrom(const QJsonObject &o)
 
 QJsonObject itemJson(const Scanner::Item &item)
 {
-    return {{"id", item.id}, {"group", item.group}, {"app", item.app}, {"label", item.label},
-            {"travel", item.travel}, {"hardware", item.hardware}, {"rewrite", item.rewrite}};
+    QJsonObject json{{"id", item.id}, {"group", item.group}, {"app", item.app}, {"label", item.label},
+                     {"travel", item.travel}, {"hardware", item.hardware}, {"rewrite", item.rewrite}};
+    if (item.differs >= 0)
+        json.insert("differs", item.differs);
+    if (!item.needs.isEmpty())
+        json.insert("needs", QJsonArray::fromStringList(item.needs));
+    return json;
 }
 
 QList<Planned> loadPlan(const QString &path)

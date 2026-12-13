@@ -77,11 +77,12 @@ Item {
         }
     }
 
+    // A readable column, centred when the window is wider than it.
     ColumnLayout {
-        anchors.left: parent.left
         anchors.top: parent.top
-        anchors.margins: win.gap * 1.6
+        anchors.topMargin: win.gap * 1.6
         width: Math.min(parent.width - win.gap * 3.2, win.textSize * 78)
+        x: Math.round((parent.width - width) / 2)
         spacing: win.gap
 
         Label {

@@ -17,7 +17,9 @@
 #include <QSet>
 #include <QThread>
 
+#include <algorithm>
 #include <csignal>
+#include <tuple>
 #include <unistd.h>
 
 namespace {
@@ -32,6 +34,25 @@ QByteArray output(const QString &program, const QStringList &arguments, int *cod
         *code = process.exitStatus() == QProcess::NormalExit && process.error() == QProcess::UnknownError ? process.exitCode() : -1;
     return process.readAllStandardOutput();
 }
+
+}  // namespace
+
+// Each of Hyprland's errors by its first line: a Lua error's search paths and stack trace
+// follow it indented, and are part of the same error, not more of them.
+QSet<QString> hyprlandErrors(const QByteArray &text)
+{
+    QSet<QString> set;
+    for (const QString &line : QString::fromUtf8(text).split('\n', Qt::SkipEmptyParts)) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty() || line.front().isSpace() || trimmed == QLatin1String("stack traceback:")
+            || trimmed.contains(QLatin1String("no errors"), Qt::CaseInsensitive))
+            continue;
+        set.insert(trimmed);
+    }
+    return set;
+}
+
+namespace {
 
 QSet<QString> lines(const QByteArray &text)
 {
@@ -54,7 +75,8 @@ QJsonObject outcomeJson(const RestoreSteps::Outcome &o)
     for (const Restore::Skip &skip : o.skipped)
         skipped.append(QJsonArray{skip.path, skip.reason});
     return {{"finished", o.finished}, {"ok", o.ok}, {"error", o.error}, {"notes", QJsonArray::fromStringList(o.notes)},
-            {"failed", QJsonArray::fromStringList(o.failed)}, {"skipped", skipped}, {"written", o.written}};
+            {"failed", QJsonArray::fromStringList(o.failed)}, {"missingIds", QJsonArray::fromStringList(o.missingIds)}, {"inUse", o.inUse},
+            {"skipped", skipped}, {"written", o.written}};
 }
 
 RestoreSteps::Outcome outcomeFrom(const QJsonObject &json)
@@ -67,6 +89,9 @@ RestoreSteps::Outcome outcomeFrom(const QJsonObject &json)
         o.notes << note.toString();
     for (const QJsonValue &failed : json.value("failed").toArray())
         o.failed << failed.toString();
+    o.inUse = json.value("inUse").toBool();
+    for (const QJsonValue &id : json.value("missingIds").toArray())
+        o.missingIds << id.toString();
     for (const QJsonValue &skip : json.value("skipped").toArray())
         o.skipped << Restore::Skip{skip.toArray().at(0).toString(), skip.toArray().at(1).toString()};
     o.written = json.value("written").toInt();
@@ -133,9 +158,9 @@ bool RestoreSteps::needsPassword() const
     // The snapshot calls sudo snapper; packages call sudo pacman, and Flatpak is installed with sudo.
     if (m_step == Snapshot)
         return true;
-    return m_step == Apps
-        && (m_items.contains(QStringLiteral("reinstall.repo")) || m_items.contains(QStringLiteral("reinstall.aur"))
-            || m_items.contains(QStringLiteral("reinstall.flatpak")));
+    // Every app: row is a package or a Flatpak; web apps need no sudo.
+    return m_step == Apps && std::any_of(m_items.cbegin(), m_items.cend(),
+                                         [](const QString &id) { return id.startsWith(QLatin1String("app:")); });
 }
 
 void RestoreSteps::givePassword(const QByteArray &password, const std::function<void(bool ok)> &then)
@@ -373,6 +398,7 @@ void RestoreSteps::run()
                         Outcome o = m_step == Apps ? appsResult() : pluginsThemesResult();
                         o.notes = before.notes + o.notes;
                         o.failed = before.failed + o.failed;
+                        o.missingIds = before.missingIds + o.missingIds;
                         o.skipped = before.skipped + o.skipped;
                         o.written += before.written;
                         return o;
@@ -446,7 +472,7 @@ void RestoreSteps::next()
     if (m_step > PluginsThemes)
         m_askpass.forget();
     if (m_step == Finish)
-        m_outcomes.insert(Finish, Outcome{true, true, {}, {}, {}, {}, 0});
+        m_outcomes.insert(Finish, Outcome{true, true, {}, {}, {}, {}, false, {}, 0});
     save();
 }
 
@@ -457,6 +483,20 @@ void RestoreSteps::skipSnapshot()
         return;
     o.ok = true;
     o.notes << tr("No snapshot was made, so app installs can't be rolled back.");
+    next();
+}
+
+void RestoreSteps::restoreAnyway()
+{
+    Outcome &o = m_outcomes[Check];
+    if (m_step != Check || m_running || !o.finished || o.ok || !o.inUse)
+        return;
+    // What was found stays in the report, as something worth knowing rather than something that failed.
+    o.ok = true;
+    o.error.clear();
+    o.notes << tr("Restored onto a computer already in use (%1): what was already here was kept as it was.")
+                   .arg(o.failed.join(QLatin1String("; ")));
+    o.failed.clear();
     next();
 }
 
@@ -489,22 +529,27 @@ RestoreSteps::Outcome RestoreSteps::check()
         break;
     }
 
-    // A fresh install only (§5.3), with no way round it.
+    // Meant for a fresh install (§5.3); one in use is said so, and the user decides.
     const QStringList beyond = SystemFacts::packagesBeyond(QString::fromUtf8(output(QStringLiteral("pacman"), {"-Qqe"})),
                                                            SystemFacts::omarchyPackages(m_config.omarchyPath));
     const bool sandbox = Restore::inSandbox(m_config.cmdline);
     if (sandbox)
         o.notes << tr("This is an Omarchy Sandbox, so ~/Sandbox and the packages it shares from the computer running it aren't counted as signs of use.");
-    o.failed = Restore::usedSigns(m_config.home, beyond, sandbox);
-    if (!o.failed.isEmpty()) {
-        o.error = tr("This computer is already in use. Restoring is only for a fresh Omarchy install, so nothing was changed.");
-        return o;
-    }
+    // Omamove itself and the package being opened are expected here, wherever they were put.
+    const QStringList ignore{m_config.helper, m_index, QFileInfo(m_index).absolutePath() + QStringLiteral("/README.txt")};
+    const QStringList signs = Restore::usedSigns(m_config.home, beyond, sandbox, ignore);
 
     const QString from = m_package.manifest.value("home").toString();
     if (!from.isEmpty() && from != m_config.home) {
         m_preview = Restore::preview(m_package, m_items, m_config.home);
         o.notes << tr("Your home folder was %1 and is now %2.").arg(from, m_config.home);
+    }
+    if (!signs.isEmpty()) {
+        o.failed = signs;
+        o.inUse = true;
+        o.error = tr("This computer is already in use. You can still restore: files already here are kept as they are, "
+                     "so the package's copies of them aren't used, and Undo removes only what the restore adds.");
+        return o;
     }
     o.ok = true;
     return o;
@@ -540,6 +585,9 @@ RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, con
         QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
         return !m_skip;
     };
+    options.itemDone = [this](const QString &item) {
+        QMetaObject::invokeMethod(this, [this, item] { emit itemDone(item); }, Qt::QueuedConnection);
+    };
     const Restore::Result result = Restore::restore(m_package, options);
     o.ok = result.status == Restore::Result::Done;
     o.error = result.error;
@@ -566,11 +614,110 @@ QJsonArray reportJson(const PackageReader::Package &package, const QString &name
     return {};
 }
 
+// The row that ticks a git plugin or theme.
+QString choiceId(const QString &kind, const QString &name)
+{
+    return (kind == QLatin1String("plugins") ? QStringLiteral("plugin:") : QStringLiteral("theme:")) + name;
+}
+
 QString desktopFile(const QString &home, const QString &name)
 {
     return home + QStringLiteral("/.local/share/applications/") + name + QStringLiteral(".desktop");
 }
 
+}
+
+namespace {
+// What apps.json says: launcher names, and which packages are system ones (kernels, drivers,
+// fonts, libraries). A package packed before that was recorded offers all of its packages.
+struct AppsInfo {
+    QHash<QString, QString> names;
+    QSet<QString> system;
+    bool isSystem(const QString &package) const { return system.contains(package); }
+};
+AppsInfo appsInfo(const PackageReader::Package &package)
+{
+    AppsInfo info;
+    for (const QJsonValue &value : reportJson(package, QStringLiteral("apps.json"))) {
+        const QJsonObject app = value.toObject();
+        const QString name = app.value("package").toString();
+        if (!app.value("name").toString().isEmpty())
+            info.names.insert(name, app.value("name").toString());
+        if (app.value("system").toBool())
+            info.system.insert(name);
+    }
+    return info;
+}
+}
+
+QStringList RestoreSteps::systemPackages(const PackageReader::Package &package)
+{
+    const AppsInfo info = appsInfo(package);
+    QStringList out;
+    for (const QString &name : reportLines(package, QStringLiteral("packages.txt")) + reportLines(package, QStringLiteral("aur.txt")))
+        if (info.isSystem(name))
+            out << name;
+    return out;
+}
+
+QSet<QString> RestoreSteps::presentChoices(const PackageReader::Package &package, const QString &home)
+{
+    QSet<QString> present;
+    const QSet<QString> installed = lines(output(QStringLiteral("pacman"), {"-Qq"}));
+    const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
+    for (const Choice &choice : installChoices(package)) {
+        const QString name = choice.id.section(':', 1);
+        if ((choice.id.startsWith(QLatin1String("app:")) && (installed.contains(name) || flatpaks.contains(name)))
+            || (choice.id.startsWith(QLatin1String("webapp:")) && QFileInfo::exists(desktopFile(home, name)))
+            || (choice.id.startsWith(QLatin1String("theme:")) && QFileInfo::exists(home + QStringLiteral("/.config/omarchy/themes/") + name)))
+            present.insert(choice.id);
+    }
+    for (const QJsonValue &value : reportJson(package, QStringLiteral("plugins.json"))) {
+        const QString name = value.toObject().value("name").toString();
+        if (!name.isEmpty() && QFileInfo::exists(home + QStringLiteral("/.config/omarchy/plugins/") + name))
+            present.insert(QStringLiteral("plugin:") + name);
+    }
+    return present;
+}
+
+QList<RestoreSteps::Choice> RestoreSteps::installChoices(const PackageReader::Package &package)
+{
+    const AppsInfo info = appsInfo(package);
+    const QHash<QString, QString> &names = info.names;
+    QList<Choice> apps, tools;
+    for (const auto &[file, source, detail] : {std::tuple{"packages.txt", "repo", ""}, std::tuple{"aur.txt", "aur", "AUR"},
+                                                std::tuple{"flatpak.txt", "flatpak", "Flatpak"}}) {
+        const QString parent = QStringLiteral("tools:") + QLatin1String(source);
+        QList<Choice> these;
+        for (const QString &name : reportLines(package, QLatin1String(file))) {
+            // A Flatpak is always an app; without its name, its id says which.
+            if (names.contains(name) || QLatin1String(source) == QLatin1String("flatpak"))
+                apps << Choice{QStringLiteral("app:") + name, names.value(name, name), QLatin1String(detail), {}, Apps};
+            else if (!info.isSystem(name))
+                these << Choice{QStringLiteral("app:") + name, name, {}, parent, Apps};
+        }
+        if (!these.isEmpty())
+            tools << Choice{parent, tr("Command-line tools"),
+                            QLatin1String(source) == QLatin1String("aur") ? tr("from the AUR") : tr("from the repositories"), {}, Apps}
+                  << these;
+    }
+    std::sort(apps.begin(), apps.end(), [](const Choice &a, const Choice &b) {
+        return QString::compare(a.label, b.label, Qt::CaseInsensitive) < 0;
+    });
+    QList<Choice> choices = apps;
+    for (const QJsonValue &value : reportJson(package, QStringLiteral("webapps.json"))) {
+        const QString name = value.toObject().value("name").toString();
+        if (!name.isEmpty())
+            choices << Choice{QStringLiteral("webapp:") + name, name, tr("web app"), {}, Apps};
+    }
+    choices << tools;
+    for (const QJsonValue &value : reportJson(package, QStringLiteral("themes.json"))) {
+        const QJsonObject theme = value.toObject();
+        if (theme.value("kind").toString() == QLatin1String("git"))
+            choices << Choice{QStringLiteral("theme:") + theme.value("name").toString(), theme.value("name").toString(),
+                              tr("theme"), {}, PluginsThemes};
+    }
+    return choices;
 }
 
 QString RestoreSteps::appsScript(Outcome *o)
@@ -582,24 +729,26 @@ QString RestoreSteps::appsScript(Outcome *o)
     QStringList script, repo;
     if (m_items.contains(QStringLiteral("reinstall.repo")))
         for (const QString &name : reportLines(m_package, QStringLiteral("packages.txt"))) {
-            if (installed.contains(name))
+            if (installed.contains(name) || !m_items.contains(QStringLiteral("app:") + name))
                 continue;
             if (available.contains(name))
                 repo << quoted(name);
-            else
+            else {
                 o->failed << tr("%1 isn't in the package repositories.").arg(name);
+                o->missingIds << QStringLiteral("app:") + name;
+            }
         }
     if (!repo.isEmpty())
         script << QStringLiteral("omarchy-pkg-add ") + repo.join(' ');
     if (m_items.contains(QStringLiteral("reinstall.aur")))
         for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
-            if (!installed.contains(name))
+            if (!installed.contains(name) && m_items.contains(QStringLiteral("app:") + name))
                 script << QStringLiteral("omarchy-pkg-aur-add ") + quoted(name) + QStringLiteral(" || true");
     if (m_items.contains(QStringLiteral("reinstall.flatpak"))) {
         const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
         QStringList wanted;
         for (const QString &id : reportLines(m_package, QStringLiteral("flatpak.txt")))
-            if (!flatpaks.contains(id))
+            if (!flatpaks.contains(id) && m_items.contains(QStringLiteral("app:") + id))
                 wanted << quoted(id);
         if (!wanted.isEmpty())
             // As root, like the packages, so the password given in the app covers it too.
@@ -613,7 +762,8 @@ QString RestoreSteps::appsScript(Outcome *o)
         for (const QJsonValue &value : reportJson(m_package, QStringLiteral("webapps.json"))) {
             const QJsonObject app = value.toObject();
             const QString name = app.value("name").toString(), iconFile = app.value("iconFile").toString();
-            if (name.isEmpty() || QFileInfo::exists(desktopFile(m_config.home, name)))
+            if (name.isEmpty() || QFileInfo::exists(desktopFile(m_config.home, name))
+                || !m_items.contains(QStringLiteral("webapp:") + name))
                 continue;
             QString icon = app.value("icon").toString();
             if (QDir::isAbsolutePath(icon))
@@ -626,8 +776,9 @@ QString RestoreSteps::appsScript(Outcome *o)
 }
 
 // After "Skip the rest of this step", what isn't there was cut short by the user, not failed.
-void RestoreSteps::missing(Outcome *o, const QString &failure, const QString &name) const
+void RestoreSteps::missing(Outcome *o, const QString &failure, const QString &name, const QString &id) const
 {
+    o->missingIds << id;
     if (m_skip)
         o->notes << tr("%1 wasn't added: you skipped the rest of this step.").arg(name);
     else
@@ -641,24 +792,30 @@ RestoreSteps::Outcome RestoreSteps::appsResult()
     const QSet<QString> available = lines(output(QStringLiteral("pacman"), {"-Slq"}));
     if (m_items.contains(QStringLiteral("reinstall.repo")))
         for (const QString &name : reportLines(m_package, QStringLiteral("packages.txt")))
-            if (!installed.contains(name) && available.contains(name))
-                missing(&o, tr("%1 couldn't be installed.").arg(name), name);
+            if (!installed.contains(name) && available.contains(name) && m_items.contains(QStringLiteral("app:") + name))
+                missing(&o, tr("%1 couldn't be installed.").arg(name), name, QStringLiteral("app:") + name);
     if (m_items.contains(QStringLiteral("reinstall.aur")))
         for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
-            if (!installed.contains(name))
-                missing(&o, tr("%1 couldn't be installed.").arg(name), name);
+            if (!installed.contains(name) && m_items.contains(QStringLiteral("app:") + name))
+                missing(&o, tr("%1 couldn't be installed.").arg(name), name, QStringLiteral("app:") + name);
     if (m_items.contains(QStringLiteral("reinstall.flatpak"))) {
         const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
         for (const QString &id : reportLines(m_package, QStringLiteral("flatpak.txt")))
-            if (!flatpaks.contains(id))
-                missing(&o, tr("%1 couldn't be installed.").arg(id), id);
+            if (!flatpaks.contains(id) && m_items.contains(QStringLiteral("app:") + id))
+                missing(&o, tr("%1 couldn't be installed.").arg(id), id, QStringLiteral("app:") + id);
     }
     if (m_items.contains(QStringLiteral("reinstall.webapps")))
         for (const QJsonValue &value : reportJson(m_package, QStringLiteral("webapps.json"))) {
             const QString name = value.toObject().value("name").toString();
-            if (!name.isEmpty() && !QFileInfo::exists(desktopFile(m_config.home, name)))
-                missing(&o, tr("The web app %1 couldn't be added.").arg(name), name);
+            if (!name.isEmpty() && !QFileInfo::exists(desktopFile(m_config.home, name))
+                && m_items.contains(QStringLiteral("webapp:") + name))
+                missing(&o, tr("The web app %1 couldn't be added.").arg(name), name, QStringLiteral("webapp:") + name);
         }
+    const QStringList system = systemPackages(m_package);
+    if (!system.isEmpty())
+        o.notes << tr("Not installed, as they're kernels, drivers, firmware, fonts or libraries: %1. A new install sets up its own "
+                      "for its hardware, and libraries come with the apps that need them. Add any you still want with omarchy-pkg-add.")
+                       .arg(system.join(QLatin1String(", ")));
     o.ok = true;  // what didn't install is listed, and the restore goes on
     return o;
 }
@@ -682,14 +839,14 @@ QString RestoreSteps::pluginsThemesScript(Outcome *o)
             if (how == QLatin1String("git") && !source.value("url").toString().isEmpty()) {
                 if (QFileInfo::exists(folder))
                     continue;
-                if (kind == QLatin1String("plugins") && !m_items.contains(QStringLiteral("plugin:") + name))
+                if (!m_items.contains(choiceId(kind, name)))
                     continue;
                 script << (kind == QLatin1String("plugins") ? QStringLiteral("omarchy-plugin-add ") : QStringLiteral("omarchy-theme-install "))
                               + quoted(source.value("url").toString())
                               + (kind == QLatin1String("plugins") ? QStringLiteral(" --yes || true") : QStringLiteral(" || true"));
                 any = true;
             } else if (how == QLatin1String("link")) {
-                o->failed << tr("%1 was a link to %2 on the old computer, so it can't be brought.").arg(name, source.value("target").toString());
+                o->notes << tr("%1 was a link to %2 on the old computer, so it can't be brought.").arg(name, source.value("target").toString());
             } else if (how == QLatin1String("package")) {
                 o->notes << tr("%1 comes with an installed package, so it arrives with the apps.").arg(name);
             }
@@ -712,10 +869,9 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
             if (source.value("kind").toString() != QLatin1String("git")
                 || QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/") + kind + '/' + name))
                 continue;
-            if (kind == QLatin1String("plugins") && !m_items.contains(QStringLiteral("plugin:") + name))
-                o.notes << tr("%1 wasn't added: you left it unticked.").arg(name);
-            else
-                missing(&o, tr("%1 couldn't be added from %2.").arg(name, source.value("url").toString()), name);
+            // An unticked one says so on its own row, so only a ticked one that didn't arrive is listed.
+            if (m_items.contains(choiceId(kind, name)))
+                missing(&o, tr("%1 couldn't be added from %2.").arg(name, source.value("url").toString()), name, choiceId(kind, name));
         }
     }
     // Made by hand: copied from the package, after the installs, which replace a folder of the same name.
@@ -732,11 +888,7 @@ RestoreSteps::Outcome RestoreSteps::settings()
     // Only errors the new settings bring count; ones already there are not ours (§11a).
     // shortcut: Hyprland's "no errors" line is dropped by its wording; compare
     // structured output if hyprctl gains a JSON form for config errors.
-    const auto errors = [] {
-        QSet<QString> set = lines(output(QStringLiteral("hyprctl"), {"configerrors"}));
-        set.removeIf([](const QString &line) { return line.contains(QLatin1String("no errors"), Qt::CaseInsensitive); });
-        return set;
-    };
+    const auto errors = [] { return hyprlandErrors(output(QStringLiteral("hyprctl"), {"configerrors"})); };
     const QSet<QString> before = errors();
     Outcome o = restoreGroups({"omarchy", "apps", "agents", "browsers", "other"}, QStringLiteral("settings"));
     if (!o.ok)
@@ -751,6 +903,14 @@ RestoreSteps::Outcome RestoreSteps::settings()
             output(QStringLiteral("omarchy-theme-set"), {theme}, &code);
         if (code != 0)
             o.notes << tr("The theme %1 couldn't be switched on. Pick it, or another, with Super+Ctrl+T.").arg(theme);
+    }
+    // The old computer's icon set, drawn in the theme's colors; its own icon drawings came with the settings.
+    const QString iconSet = m_package.manifest.value("iconSet").toString();
+    if (!iconSet.isEmpty() && m_items.contains(QStringLiteral("omarchy.state"))) {
+        int code = -1;
+        output(QStringLiteral("omarchy-icons-set"), {iconSet}, &code);
+        if (code != 0)
+            o.notes << tr("The icon set %1 couldn't be picked. Pick it, or another, under Appearance > Icons in the Omarchy menu.").arg(iconSet);
     }
     output(QStringLiteral("hyprctl"), {"reload"});
     const QSet<QString> fresh = errors() - before;

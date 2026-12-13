@@ -1,8 +1,8 @@
 import QtQuick
 import QtQuick.Controls
 
-// A tag in its theme color: on an item ("changed"), or counted on a closed
-// group ("3 changed").
+// A tag in its theme color: on an item ("large"), or counted on a closed
+// group ("3 large").
 Rectangle {
     id: pill
     property string kind

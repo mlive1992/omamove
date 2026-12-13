@@ -9,6 +9,8 @@
         <file alias="SidePanel.qml">SidePanel.qml</file>
         <file alias="TagPill.qml">TagPill.qml</file>
         <file alias="TickBox.qml">TickBox.qml</file>
+        <file alias="Chevron.qml">Chevron.qml</file>
+        <file alias="Toggle.qml">Toggle.qml</file>
         <file alias="BottomBar.qml">BottomBar.qml</file>
         <file alias="OutlineButton.qml">OutlineButton.qml</file>
         <file alias="catalogue.json">catalogue.json</file>

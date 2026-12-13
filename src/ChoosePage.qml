@@ -9,6 +9,35 @@ Item {
     id: page
     property string pickerError
 
+    // A look at one of Omarchy's files before packing it: after resting the pointer on its row,
+    // or with V on the selected row, which it then follows until Esc or V closes it.
+    property int previewRow: -1
+    property string previewText
+    property bool previewByKey: false
+    function showPreview(row, byKey) {
+        const text = row >= 0 ? packModel.preview(row) : ""
+        page.previewText = text
+        page.previewRow = text === "" ? -1 : row
+        page.previewByKey = byKey && text !== ""
+    }
+    onPreviewRowChanged: win.previewing = page.previewRow >= 0
+    Shortcut {
+        sequence: "V"
+        enabled: backend.page === "choose" && !win.typing
+        onActivated: page.showPreview(page.previewRow === list.currentIndex ? -1 : list.currentIndex, true)
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: page.previewRow >= 0
+        onActivated: page.showPreview(-1, false)
+    }
+    Timer {
+        id: hoverTimer
+        property int row: -1
+        interval: 600
+        onTriggered: if (!page.previewByKey) page.showPreview(row, false)
+    }
+
     Connections {
         target: backend
         function onPickerFailed(message) { page.pickerError = message }
@@ -34,6 +63,9 @@ Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.margins: win.gap * 1.2
+        // Wide enough for the list and its side panel, centred beyond that.
+        Layout.maximumWidth: win.textSize * 110
+        Layout.alignment: Qt.AlignHCenter
         spacing: win.gap * 0.75
 
         RowLayout {
@@ -47,45 +79,6 @@ Item {
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
             }
-
-            // Everything found, or only what differs from Omarchy's defaults (§6.2).
-            Rectangle {
-                implicitWidth: filters.implicitWidth
-                implicitHeight: filters.implicitHeight
-                radius: theme.radius
-                color: "transparent"
-                border.color: win.rule
-
-                Row {
-                    id: filters
-                    Repeater {
-                        model: [
-                            { changedOnly: false, text: qsTr("All found") },
-                            { changedOnly: true, text: qsTr("Changed from defaults") }
-                        ]
-                        delegate: Rectangle {
-                            required property var modelData
-                            readonly property bool on: packModel.changedOnly === modelData.changedOnly
-                            implicitWidth: filterLabel.implicitWidth + win.gap
-                            implicitHeight: filterLabel.implicitHeight + win.textSize * 0.8
-                            radius: theme.radius
-                            color: on ? theme.colors.selection : "transparent"
-
-                            Label {
-                                id: filterLabel
-                                anchors.centerIn: parent
-                                text: modelData.text
-                                color: parent.on ? theme.foreground : win.dim
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: packModel.changedOnly = modelData.changedOnly
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         RowLayout {
@@ -93,6 +86,10 @@ Item {
             Layout.fillHeight: true
             spacing: win.gap
 
+            ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: win.textSize * 0.6
             // The list, in its frame.
             Rectangle {
                 Layout.fillWidth: true
@@ -117,6 +114,8 @@ Item {
                     const opens = event.key === Qt.Key_Right
                     if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
                         list.currentIndex = packModel.nextShown(list.currentIndex, event.key === Qt.Key_Down ? 1 : -1)
+                        if (page.previewByKey)
+                            page.showPreview(list.currentIndex, true)
                     } else if (event.key === Qt.Key_Space) {
                         packModel.toggle(list.currentIndex)
                     } else if (event.key === Qt.Key_Right || event.key === Qt.Key_Left) {
@@ -168,6 +167,16 @@ Item {
                         id: hover
                         anchors.fill: parent
                         hoverEnabled: true
+                        onContainsMouseChanged: {
+                            if (containsMouse) {
+                                hoverTimer.row = row.index
+                                hoverTimer.restart()
+                            } else if (hoverTimer.row === row.index) {
+                                hoverTimer.stop()
+                                if (!page.previewByKey && page.previewRow === row.index)
+                                    page.showPreview(-1, false)
+                            }
+                        }
                         onClicked: {
                             list.currentIndex = row.index
                             list.forceActiveFocus()
@@ -186,10 +195,14 @@ Item {
                         anchors.rightMargin: win.textSize * 0.5
                         spacing: win.textSize * 0.7
 
-                        Label {
+                        Item {
                             Layout.preferredWidth: win.textSize
-                            text: row.kind === "item" ? "" : row.expanded ? "▾" : "▸"
-                            color: win.dim
+                            Layout.preferredHeight: win.textSize
+                            Chevron {
+                                anchors.fill: parent
+                                visible: row.kind !== "item"
+                                open: row.expanded
+                            }
                         }
                         TickBox {
                             check: row.check
@@ -243,6 +256,53 @@ Item {
                         }
                     }
                 }
+            }
+
+            // The preview, just below its row, or above it where the list ends.
+            Rectangle {
+                id: preview
+                objectName: "filePreview"
+                readonly property Item anchorRow: page.previewRow >= 0 ? list.itemAtIndex(page.previewRow) : null
+                readonly property real rowTop: anchorRow ? anchorRow.y - list.contentY + list.y : 0
+                visible: anchorRow !== null
+                z: 2
+                anchors.right: parent.right
+                anchors.rightMargin: win.textSize
+                width: Math.min(parent.width * 0.7, win.textSize * 62)
+                height: Math.min(previewLabel.implicitHeight + win.textSize * 1.4, parent.height * 0.75)
+                y: rowTop + (anchorRow ? anchorRow.height : 0) + height + 2 <= parent.height
+                   ? rowTop + (anchorRow ? anchorRow.height : 0) + 2 : Math.max(0, rowTop - height - 2)
+                radius: Math.min(4, theme.radius)
+                color: theme.background
+                border.color: theme.accent
+                clip: true
+                Accessible.role: Accessible.ToolTip
+                Accessible.name: page.previewText
+
+                Label {
+                    id: previewLabel
+                    x: win.textSize * 0.7
+                    y: win.textSize * 0.7
+                    width: parent.width - win.textSize * 1.4
+                    text: page.previewText
+                    textFormat: Text.PlainText
+                    wrapMode: Text.NoWrap
+                    elide: Text.ElideRight
+                    font.pixelSize: win.smallSize
+                    color: theme.foreground
+                }
+            }
+            }
+            // What can't travel isn't a choice, so it's a line under the list, not a row in it.
+            Small {
+                Layout.fillWidth: true
+                color: win.dim
+                text: qsTr("Boot menu, snapshots, fingerprint and disk layout belong to this computer, so they aren't copied. They're written down in the package, to set up again by hand.")
+            }
+            Small {
+                Layout.fillWidth: true
+                color: win.dim
+                text: qsTr("Apps, tools and themes travel as lists. On the new computer you tick each one to install, and what's already there is left as it is.")
             }
             }
 
@@ -341,13 +401,12 @@ Item {
                     SidePanel {
                         heading: qsTr("Encryption")
 
-                        Switch {
+                        Toggle {
                             objectName: "encryptSwitch"
                             Layout.fillWidth: true
                             text: qsTr("Encrypt this package")
                             checked: packModel.encrypted
-                            focusPolicy: Qt.NoFocus
-                            onToggled: packModel.encrypted = checked
+                            onToggled: packModel.encrypted = !packModel.encrypted
                         }
                         Small {
                             visible: !packModel.encrypted && packModel.lockedCount > 0
@@ -378,18 +437,28 @@ Item {
                                 color: theme.colors.orange
                                 text: qsTr("There's no recovery. Without this password the package can't be opened, by you or anyone.")
                             }
-                            CheckBox {
-                                id: saved
+                            // A tick like the list's, at the same gap as the lines above.
+                            RowLayout {
                                 Layout.fillWidth: true
-                                text: qsTr("I've saved this password somewhere safe")
-                                checked: backend.passwordSaved
-                                focusPolicy: Qt.NoFocus
-                                onToggled: backend.passwordSaved = checked
-                                contentItem: Label {
-                                    leftPadding: saved.indicator.width + saved.spacing
-                                    text: saved.text
+                                spacing: win.textSize * 0.6
+                                Accessible.role: Accessible.CheckBox
+                                Accessible.name: savedLabel.text
+                                Accessible.checkable: true
+                                Accessible.checked: backend.passwordSaved
+                                Accessible.onToggleAction: backend.passwordSaved = !backend.passwordSaved
+                                TickBox {
+                                    Layout.alignment: Qt.AlignTop
+                                    check: backend.passwordSaved ? 2 : 0
+                                }
+                                Label {
+                                    id: savedLabel
+                                    Layout.fillWidth: true
+                                    text: qsTr("I've saved this password somewhere safe")
                                     wrapMode: Text.Wrap
-                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                TapHandler {
+                                    cursorShape: Qt.PointingHandCursor
+                                    onTapped: backend.passwordSaved = !backend.passwordSaved
                                 }
                             }
                         }
@@ -400,12 +469,10 @@ Item {
 
                         Repeater {
                             model: [
-                                { kind: "changed", meaning: qsTr("differs from Omarchy's default") },
                                 { kind: "hardware", meaning: qsTr("may not suit the new computer") },
                                 { kind: "reinstall", meaning: qsTr("listed, then installed again") },
                                 { kind: "handmade", meaning: qsTr("packed as files") },
                                 { kind: "large", meaning: qsTr("1 GB or more") },
-                                { kind: "note", meaning: qsTr("written down, not copied") },
                                 { kind: "locked", meaning: qsTr("needs encryption") }
                             ]
                             delegate: RowLayout {

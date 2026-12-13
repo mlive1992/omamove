@@ -91,6 +91,23 @@ void walk(const QString &home, const QString &rel, const std::function<bool(cons
 
 // Omarchy ships defaults only for .config; anything else, and a file Omarchy
 // has no copy of, is the user's own.
+// Lines in one file and not the other, each way: about what diff reports, without its alignment.
+int differingLines(const QString &mine, const QString &shipped)
+{
+    QFile a(mine), b(shipped);
+    if (!a.open(QIODevice::ReadOnly) || !b.open(QIODevice::ReadOnly))
+        return 0;
+    QHash<QByteArray, int> counts;
+    for (const QByteArray &line : a.readAll().split('\n'))
+        ++counts[line];
+    for (const QByteArray &line : b.readAll().split('\n'))
+        --counts[line];
+    int differ = 0;
+    for (const int count : std::as_const(counts))
+        differ += std::abs(count);
+    return differ;
+}
+
 bool differsFromDefault(const QString &home, const QString &omarchyConfig, const QString &rel)
 {
     const QString prefix = QStringLiteral(".config/");
@@ -187,19 +204,70 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
             walked = root;
             walk(home, root, skip, take);
         }
+        // A file the same as Omarchy's ships with every install, so it isn't offered.
+        if (entry.value("defaults").toBool() && !entry.value("perFile").toBool())
+            item.paths.removeIf([&](const QString &rel) {
+                if (differsFromDefault(home, omarchyConfig, rel))
+                    return false;
+                item.size -= QFileInfo(home + '/' + rel).size();
+                return true;
+            });
         if (item.paths.isEmpty())
             continue;
         item.files = item.paths.size();
         item.large = item.size >= LargeSize;
-        item.changed = !entry.value("defaults").toBool()
-            || std::any_of(item.paths.begin(), item.paths.end(),
-                           [&](const QString &rel) { return differsFromDefault(home, omarchyConfig, rel); });
-        items << item;
+        if (!entry.value("perFile").toBool()) {
+            items << item;
+            continue;
+        }
+        // Omarchy's own settings: a row for each file the user changed or added, and nothing for the
+        // rest, which the new install has already. Samples never run, and .bak files are leftovers.
+        const QJsonObject names = catalogue.value("fileNames").toObject();
+        for (const QString &rel : std::as_const(item.paths)) {
+            const QString name = QFileInfo(rel).fileName();
+            if (name.endsWith(QLatin1String(".sample")) || name.contains(QLatin1String(".bak")))
+                continue;
+            const QString shipped = omarchyConfig + '/' + rel.mid(QStringLiteral(".config/").size());
+            const bool own = !rel.startsWith(QLatin1String(".config/")) || !QFileInfo::exists(shipped);
+            if (!own && !differsFromDefault(home, omarchyConfig, rel))
+                continue;
+            Item one = item;
+            one.id = item.id + ':' + rel;
+            one.label = rel.startsWith(QLatin1String(".config/")) ? rel.mid(QStringLiteral(".config/").size()) : rel;
+            one.app = names.value(rel).toString();  // a file of the user's own keeps just its path
+            one.paths = {rel};
+            one.files = 1;
+            one.size = QFileInfo(home + '/' + rel).size();
+            one.large = one.size >= LargeSize;
+            one.differs = own ? 0 : std::max(1, differingLines(home + '/' + rel, shipped));
+            items << one;
+        }
+    }
+
+    // A Hyprland file that loads one of the user's own files ("require('hypr.extras')") stops
+    // Hyprland's config without it: the new install has no copy of its own, so they tick together.
+    QHash<QString, QString> ownFiles;  // path -> item id
+    for (const Item &item : std::as_const(items))
+        if (item.differs == 0)
+            ownFiles.insert(item.paths.value(0), item.id);
+    static const QRegularExpression required(QStringLiteral("require\\s*\\(?\\s*[\"']hypr\\.([\\w./-]+)[\"']"));
+    for (Item &item : items) {
+        const QString rel = item.paths.value(0);
+        if (item.differs < 0 || !rel.startsWith(QLatin1String(".config/hypr/")) || !rel.endsWith(QLatin1String(".lua")))
+            continue;
+        QFile file(home + '/' + rel);
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString text = QString::fromUtf8(file.read(1 << 20));
+        for (auto it = required.globalMatch(text); it.hasNext();) {
+            const QString needed = QStringLiteral(".config/hypr/") + it.next().captured(1).replace('.', '/') + QStringLiteral(".lua");
+            if (const QString id = ownFiles.value(needed); !id.isEmpty() && id != item.id && !item.needs.contains(id))
+                item.needs << id;
+        }
     }
 
     const auto addTree = [&](Item item, const std::function<bool(const QString &)> &skip) {
         item.travel = QStringLiteral("copy");
-        item.changed = true;
         // What the walk leaves out is kept, so the writer can replay it exactly.
         const auto skipAndNote = [&](const QString &rel) {
             if (!skip(rel))
@@ -227,7 +295,6 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
     loose.group = QStringLiteral("personal");
     loose.label = QT_TR_NOOP("Files in your home folder");  // English here; translated where it is shown
     loose.travel = QStringLiteral("copy");
-    loose.changed = true;
     const QDir homeDir(home);
     for (const QFileInfo &info : homeDir.entryInfoList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot, QDir::Name)) {
         if (info.isDir() && !info.isSymLink()) {

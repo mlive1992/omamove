@@ -12,16 +12,36 @@
 #include <atomic>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QStringList>
 
 class QFileSystemWatcher;
 class QThread;
+
+// Hyprland's config errors, one per error, by its first line.
+QSet<QString> hyprlandErrors(const QByteArray &text);
 
 class RestoreSteps : public QObject {
     Q_OBJECT
 public:
     enum Step { Check, Snapshot, Apps, PluginsThemes, Settings, Personal, Secrets, Finish };
     Q_ENUM(Step)
+
+    // One thing the Apps or Plugins & themes step can install, ticked on its own.
+    struct Choice {
+        QString id;      // app:<package>, webapp:<name>, theme:<name>; a tools:<source> row holds tools
+        QString label;   // the launcher name, or the package for a command-line tool
+        QString detail;
+        QString parent;  // the tools:<source> row a command-line tool sits under
+        Step step;
+    };
+    // Every choice the package offers, apps by their launcher names (§ apps.json); a package
+    // made before those were recorded shows all its packages as command-line tools.
+    static QList<Choice> installChoices(const PackageReader::Package &package);
+    // Packages that are neither an app nor a command (libraries, fonts, drivers, the kernel): never installed, only listed.
+    static QStringList systemPackages(const PackageReader::Package &package);
+    // The apps, web apps, themes and plugins in the package that this computer already has.
+    static QSet<QString> presentChoices(const PackageReader::Package &package, const QString &home);
 
     struct Config {
         QString home;
@@ -39,6 +59,8 @@ public:
         QString error;        // why it stopped, when it did
         QStringList notes;    // worth knowing, not wrong: "made on a newer 4.x"
         QStringList failed;   // skipped and listed: packages not found, new config errors
+        QStringList missingIds;  // the ticked rows (app:, webapp:, theme:, plugin:) that didn't arrive
+        bool inUse = false;   // Check: this computer already has files of its own; the user may go on
         QList<Restore::Skip> skipped;  // files left as they were
         int written = 0;
     };
@@ -83,6 +105,8 @@ public:
     void next();
     // Past a snapshot that failed, after the user was warned app installs then can't be rolled back.
     void skipSnapshot();
+    // Goes on from a Check that found this computer in use, at the user's word.
+    void restoreAnyway();
     // Takes back the Settings step, when its settings made errors (listed in its outcome's failed).
     Restore::UndoResult revertSettings();
     // Takes back every file the restore wrote, newest step first, and ends the session.
@@ -91,6 +115,7 @@ public:
 signals:
     void stepFinished(RestoreSteps::Step step);
     void progress(qint64 done, qint64 total);
+    void itemDone(const QString &item);
     void logChanged();
 
 private:
@@ -107,7 +132,7 @@ private:
 
     Outcome check();
     QString appsScript(Outcome *outcome);
-    void missing(Outcome *o, const QString &failure, const QString &name) const;
+    void missing(Outcome *o, const QString &failure, const QString &name, const QString &id) const;
     Outcome appsResult();
     QString pluginsThemesScript(Outcome *outcome);
     Outcome pluginsThemesResult();

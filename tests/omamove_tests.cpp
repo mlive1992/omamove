@@ -17,6 +17,7 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <QXmlStreamReader>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -193,7 +194,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"omarchy-launch-floating-terminal-with-presentation", "bash -c \"$*\""},
         {"omarchy-version", "cat \"$F/version\""},
         {"omarchy-snapshot", "fails && { echo 'No Snapper configs found'; exit \"$(cat \"$F/snapshot-code\" 2>/dev/null || echo 1)\"; }; echo 'Snapshot 1 created'"},
-        {"pacman", "case $1 in -Qq) cat \"$F/installed\";; -Slq) cat \"$F/available\";; -Qqe) cat \"$F/explicit\" 2>/dev/null;; esac"},
+        {"pacman", "case $1 in -Qq) cat \"$F/installed\";; -Slq) cat \"$F/available\";; -Qqe) cat \"$F/explicit\" 2>/dev/null;; -Ql) cat \"$F/files\";; esac"},
         {"omarchy-pkg-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
         {"omarchy-pkg-aur-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
         {"flatpak", "case $1 in list) cat \"$F/flatpaks\" 2>/dev/null;; install) shift 4; printf '%s\\n' \"$@\" >> \"$F/flatpaks\";; esac"},
@@ -201,6 +202,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"omarchy-plugin-add", "fails && exit 1; mkdir -p \"$H/.config/omarchy/plugins/$(basename \"$1\" .git)\""},
         {"omarchy-theme-install", "fails && exit 1; mkdir -p \"$H/.config/omarchy/themes/$(basename \"$1\" .git)\""},
         {"omarchy-theme-set", "true"},
+        {"omarchy-icons-set", "[ \"$1\" = arcade ]"},
         {"hyprctl", "case $1 in configerrors) cat \"$F/errors\" 2>/dev/null || echo 'no errors';; reload) [ -f \"$F/errors-after\" ] && cp \"$F/errors-after\" \"$F/errors\"; true;; esac"},
         {"omarchy-shell", "true"},
         {"omarchy-show-done", "true"},
@@ -253,9 +255,10 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     monitors.travel = "copy";
     monitors.hardware = true;
     monitors.paths = {".config/hypr/monitors.lua"};
+    monitors.needs = {"omarchy.state"};  // stands in for a file hyprland.lua loads
     packed << mine << icons << monitors;
     PackageWriter::Options options = packOptions(old, dir + "/package");
-    options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}, {"theme", "mine"}};
+    options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}, {"theme", "mine"}, {"iconSet", "arcade"}};
     options.password = password;
     put(old, ".local/state/omarchy/settings/font", "JetBrainsMono\n");
     Scanner::Item state;
@@ -290,7 +293,9 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
         packed << ssh << keyring << logins;
     }
     options.report = {
-        {"packages.txt", "steam\nghost\ngit\n"},
+        {"packages.txt", "steam\nghost\ngit\nhtop\nlinux-firmware\n"},
+        {"apps.json", R"([{"package":"steam","name":"Steam","system":false},{"package":"ghost","system":false},)"
+                      R"({"package":"git","system":false},{"package":"htop","system":false},{"package":"linux-firmware","system":true},{"package":"yay-thing","system":false}])"},
         {"aur.txt", "yay-thing\n"},
         {"flatpak.txt", "org.example.App\n"},
         {"webapps.json", R"([{"name":"HEY","url":"https://hey.com","icon":"HEY","iconFile":".local/share/icons/hicolor/256x256/apps/HEY.png"}])"},
@@ -300,7 +305,8 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     if (PackageWriter::pack(packed, options).status != PackageWriter::Result::Done)
         return {};
     *items = {"personal:Docs", "apps.app", "omarchy.state", "handmade.themes.mine", "reinstall.webapps", "reinstall.repo", "reinstall.aur",
-              "reinstall.flatpak", "reinstall.plugins", "plugin:weather", "reinstall.themes"};
+              "reinstall.flatpak", "reinstall.plugins", "plugin:weather", "reinstall.themes",
+              "app:steam", "app:ghost", "app:git", "app:yay-thing", "app:org.example.App", "webapp:HEY", "theme:tokyo"};
     return dir + "/package/test-2026-12-12.omamove";
 }
 
@@ -533,6 +539,28 @@ private slots:
 
     void initTestCase() { QQuickStyle::setStyle("Material"); }
 
+    // Kernels, firmware, drivers, fonts and libraries are held back; commands, bundles and plugins are offered.
+    void systemPackagesAreHeldBack() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        fakeCommands(dir.path(), dir.filePath("home"));
+        write(dir.filePath("fake/files"),
+              "git /usr/bin/git\n"
+              "linux /usr/lib/modules/6.1/vmlinuz\n"
+              "linux-firmware /usr/share/licenses/linux-firmware/LICENSE\n"
+              "noto-fonts /usr/share/fonts/noto/NotoSans.ttf\nnoto-fonts /usr/share/fontconfig/conf.avail/66-noto.conf\n"
+              "libyaml /usr/lib/libyaml.so.0\nlibyaml /usr/include/yaml.h\nlibyaml /usr/share/licenses/libyaml/License\n"
+              "python-gobject /usr/lib/python3.14/site-packages/gi/__init__.py\n"
+              "qemu-desktop /usr/share/licenses/qemu-desktop/LICENSE\n"
+              "php-sqlite /usr/lib/php/modules/sqlite3.so\n"
+              "tesseract-data-eng /usr/share/tessdata/eng.traineddata\n");
+        QSet<QString> system;
+        SystemFacts::launcherNames({"git", "linux", "linux-firmware", "noto-fonts", "libyaml", "python-gobject", "qemu-desktop", "php-sqlite",
+                       "tesseract-data-eng", "base"}, &system);
+        QCOMPARE(system, QSet<QString>({"linux", "linux-firmware", "noto-fonts", "libyaml", "python-gobject"}));
+        qputenv("PATH", path);
+    }
+
     void packModelGroupsTicksAndLocks() {
         QTemporaryDir dir;
         const QString home = dir.path();
@@ -555,11 +583,12 @@ private slots:
                                    make("omarchy.bar", "omarchy", "Waybar", "Bar"),
                                    make("secret.ssh", "secrets", "SSH", "Keys"),
                                    make("other:thing", "other", "", "thing")};
-        items[1].changed = items[2].changed = true;
         items[2].hardware = true;
         items[4].travel = QStringLiteral("secret");
         SystemFacts::Lists lists;
         lists.repo = {"git", "vim"};
+        lists.names = {{"vim", "Vim"}};
+        lists.system = {"git"};
         lists.themes = {{"mine", "hand-made", "", ""}, {"tokyo", "git", "https://example.com/tokyo", ""}};
 
         PackModel model;
@@ -591,7 +620,6 @@ private slots:
         QCOMPARE(get("Other", PackModel::CheckRole).toInt(), 0);
         QVERIFY(get("SSH", PackModel::LockedRole).toBool());
         const QVariantList tags = get("Omarchy & Hyprland", PackModel::TagsRole).toList();
-        QVERIFY(tags.contains(QVariantMap{{"kind", "changed"}, {"count", 2}}));
         QVERIFY(tags.contains(QVariantMap{{"kind", "hardware"}, {"count", 1}}));
 
         // Ticking a locked secret turns encryption on; turning it off unticks it.
@@ -609,14 +637,6 @@ private slots:
         QCOMPARE(get("Input", PackModel::CheckRole).toInt(), 0);
         model.toggle(group);
 
-        // "Changed from defaults" hides Omarchy's unchanged files, and so leaves them out.
-        model.setChangedOnly(true);
-        QVERIFY(!get("Waybar", PackModel::ShownRole).toBool());
-        QStringList ids;
-        for (const Scanner::Item &item : model.selectedItems())
-            ids << item.id;
-        QCOMPARE(ids, QStringList({"personal:Docs", "omarchy.input", "omarchy.monitors", "handmade.themes.mine"}));
-        model.setChangedOnly(false);
 
         // Keyboard moves skip what a closed group hides.
         QCOMPARE(model.nextShown(rowOf("Docs"), 1), group);
@@ -629,7 +649,14 @@ private slots:
         QCOMPARE(report.value("packages.txt"), QByteArray("git\nvim\n"));
         QVERIFY(report.value("themes.json").contains("tokyo"));
         QVERIFY(!report.value("themes.json").contains("\"mine\""));
+        // Not choices: the notes and the apps' launcher names travel whatever is ticked, and aren't rows.
         QCOMPARE(report.value("not-copied.txt"), QByteArray("notes"));
+        const QJsonArray apps = QJsonDocument::fromJson(report.value("apps.json")).array();
+        QCOMPARE(apps.size(), 2);  // every package, so the restore knows which give a command
+        QCOMPARE(apps.at(0).toObject().value("system").toBool(), true);
+        QCOMPARE(apps.at(1).toObject().value("name").toString(), QString("Vim"));
+        for (int row = 0; row < model.rowCount(); ++row)
+            QVERIFY(model.data(model.index(row), PackModel::LabelRole).toString() != "Noted, not copied");
     }
 
     void backendScansAndPacks() {
@@ -779,6 +806,44 @@ private slots:
         QVERIFY(Scanner::globRegex(".config/a+b (1)").match(".config/a+b (1)").hasMatch());
     }
 
+    void iconTemplatesTakeOnlyTheThemesColors() {
+        // Omarchy draws an app's launcher icon from <icon name>.svg.tpl in each icon set, filling in
+        // roles from the theme; a fixed color wouldn't follow it, and an unknown role isn't filled.
+        const QSet<QString> roles{"icon_main", "icon_main_end", "icon_mark", "icon_paper", "icon_body", "icon_edge",
+                                  "icon_ink", "icon_shadow", "icon_contrast", "icon_red", "icon_orange"};
+        const QString share = QFileInfo(QFINDTESTDATA("../share/omamove.desktop")).absolutePath();
+        for (const char *set : {"papercraft", "arcade"}) {
+            const QString path = share + "/icons/" + set + "/omamove.svg.tpl";
+            QString text = QString::fromUtf8(readFile(path));
+            QVERIFY2(!text.isEmpty(), qPrintable(path));
+            static const QRegularExpression role(QStringLiteral("\\{\\{ ([a-z_]+) \\}\\}"));
+            for (auto it = role.globalMatch(text); it.hasNext();) {
+                const QString name = it.next().captured(1);
+                QVERIFY2(roles.contains(name), qPrintable(name));
+            }
+            text.replace(role, QStringLiteral("#123456"));
+            QVERIFY2(!QRegularExpression(QStringLiteral("#[0-9A-Fa-f]{6}")).match(text.remove(QStringLiteral("#123456"))).hasMatch(), set);
+            QXmlStreamReader xml(text.replace(QStringLiteral("fill=\"\""), QStringLiteral("fill=\"#123456\"")));
+            while (!xml.atEnd())
+                xml.readNext();
+            QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
+        }
+    }
+
+    void hyprlandErrorsCountEachErrorOnce() {
+        // A Lua error's search paths and stack trace are indented under it: one error, not many.
+        const QByteArray text = "/home/me/.config/hypr/hyprland.lua:75: module 'hypr.extras' not found:\n"
+                                "\tno field package.preload['hypr.extras']\n"
+                                "\tno file '/home/me/.config/hypr/extras.lua'\n"
+                                "stack traceback:\n"
+                                "\t[C]: in global 'require'\n"
+                                "\t/home/me/.config/hypr/hyprland.lua:75: in main chunk\n"
+                                "config option <general:gaps> does not exist\n";
+        QCOMPARE(hyprlandErrors(text), QSet<QString>({"/home/me/.config/hypr/hyprland.lua:75: module 'hypr.extras' not found:",
+                                                       "config option <general:gaps> does not exist"}));
+        QVERIFY(hyprlandErrors("no errors\n").isEmpty());
+    }
+
     void scannerSortsAFakeHome() {
         QTemporaryDir dir;
         const QString home = dir.filePath("home"), defaults = dir.filePath("omarchy/config");
@@ -786,6 +851,16 @@ private slots:
         QVERIFY(put(home, ".config/hypr/bindings.lua", "same"));
         QVERIFY(put(home, ".config/hypr/monitors.lua"));
         QVERIFY(put(home, ".config/hypr/my-rules.lua"));
+        QVERIFY(put(defaults, "hypr/input.lua", "a\nb\nc\n"));
+        QVERIFY(put(home, ".config/hypr/input.lua", "a\nB\nc\nd\n"));
+        QVERIFY(put(defaults, "omarchy/hooks/post-update.d/note.sample", "x"));
+        QVERIFY(put(defaults, "hypr/hyprland.lua", "require(\"hypr.input\")\n"));
+        QVERIFY(put(home, ".config/hypr/hyprland.lua", "require(\"hypr.input\")\nrequire(\"hypr.my-rules\")\n"));
+        QVERIFY(put(defaults, "alacritty/alacritty.toml", "same"));
+        QVERIFY(put(home, ".config/alacritty/alacritty.toml", "same"));
+        QVERIFY(put(defaults, "kitty/kitty.conf", "font 12"));
+        QVERIFY(put(home, ".config/kitty/kitty.conf", "font 14"));
+        QVERIFY(put(home, ".config/omarchy/hooks/post-update.d/note.sample", "y"));
         QVERIFY(put(home, ".ssh/id_ed25519"));
         QVERIFY(put(home, ".claude/.credentials.json"));
         QVERIFY(put(home, ".claude/.credentials.json.tmp.1234"));
@@ -812,6 +887,9 @@ private slots:
         QVERIFY(put(home, ".config/gh/config.yml"));
         QVERIFY(put(home, ".config/uwsm/default"));
         QVERIFY(put(home, ".config/uwsm/env.d/10-gpu-renderer"));
+        QVERIFY(put(home, ".config/fontconfig/fonts.conf"));
+        QVERIFY(put(home, ".config/fontconfig/fonts.conf.broken.20261121-200918"));
+        QVERIFY(put(home, ".config/omarchy/icons/papercraft/omamove.svg.tpl"));
         QVERIFY(QDir(home).mkpath("Videos"));
         QVERIFY(QFile::link("/nowhere", home + "/broken-link"));
 
@@ -825,7 +903,9 @@ private slots:
 
         // The session's graphics card setup names this machine's cards, and stops
         // Hyprland starting anywhere else, so it's never packed; the rest of uwsm is.
-        QCOMPARE(paths("omarchy.state"), QStringList{".config/uwsm/default"});
+        // The font choice and your own icon drawings go with the other Omarchy choices; a broken copy doesn't.
+        QCOMPARE(paths("omarchy.state"), (QStringList{".config/fontconfig/fonts.conf", ".config/omarchy/icons/papercraft/omamove.svg.tpl", ".config/uwsm/default"}));
+        QVERIFY(!find(items, "other:.config/fontconfig"));
         // GitHub CLI's settings travel as settings; its token stays a secret.
         QCOMPARE(paths("apps.gh"), QStringList{".config/gh/config.yml"});
         QCOMPARE(paths("secret.gh"), QStringList{".config/gh/hosts.yml"});
@@ -841,11 +921,27 @@ private slots:
         // Memory is a setting; the rest of the projects folder is sessions.
         QCOMPARE(paths("agents.claude-code.settings"), QStringList({".claude/projects/-home-me/memory/note.md", ".claude/settings.json"}));
         QCOMPARE(paths("agents.claude-code.sessions"), QStringList{".claude/projects/-home-me/session.jsonl"});
-        // Hyprland: monitors are hardware; a file equal to Omarchy's is unchanged.
-        QVERIFY(find(items, "omarchy.monitors")->hardware);
-        QVERIFY(!find(items, "omarchy.input")->changed);
-        QVERIFY(find(items, "omarchy.hyprland")->changed);
-        QCOMPARE(paths("omarchy.hyprland"), QStringList{".config/hypr/my-rules.lua"});
+        // Omarchy's own settings: a row per file the user changed or added, by its plain name, saying
+        // how much changed; a file equal to Omarchy's, and a sample, have none. Monitors are hardware.
+        QVERIFY(find(items, "omarchy.monitors:.config/hypr/monitors.lua")->hardware);
+        QVERIFY(!find(items, "omarchy.input:.config/hypr/bindings.lua"));
+        QVERIFY(!find(items, "omarchy.input"));
+        const Scanner::Item *input = find(items, "omarchy.input:.config/hypr/input.lua");
+        QVERIFY(input);
+        QCOMPARE(input->app, QString("Keyboard, mouse & touchpad"));
+        QCOMPARE(input->label, QString("hypr/input.lua"));
+        QCOMPARE(input->differs, 3);  // b became B, and d was added
+        const Scanner::Item *mine = find(items, "omarchy.hyprland:.config/hypr/my-rules.lua");
+        QVERIFY(mine && mine->app.isEmpty());
+        QCOMPARE(mine->differs, 0);
+        // hyprland.lua loads my-rules.lua, which Omarchy has no copy of, so it's ticked with it;
+        // input.lua has Omarchy's copy to fall back on.
+        QCOMPARE(find(items, "omarchy.hyprland:.config/hypr/hyprland.lua")->needs, QStringList{mine->id});
+        for (const Scanner::Item &item : items)
+            QVERIFY2(!item.paths.contains(".config/omarchy/hooks/post-update.d/note.sample"), qPrintable(item.id));
+        // App settings Omarchy ships: a file the same as Omarchy's isn't offered, a changed one is.
+        QCOMPARE(paths("apps.terminals"), QStringList{".config/kitty/kitty.conf"});
+        QCOMPARE(find(items, "apps.terminals")->size, qint64(7));
         // Apps that aren't here have no item.
         QVERIFY(!find(items, "agents.codex.settings"));
         QVERIFY(!find(items, "browsers.zen"));
@@ -1124,8 +1220,13 @@ private slots:
                                       {".claude/projects/" + oldDashed + "-Projects-site", ".claude/projects/" + newDashed + "-Projects-site"}}));
         QCOMPARE(preview.notRewritten, QStringList({".config/app/icon.bin"}));
 
+        // Each chosen item is called done once, as its last file is dealt with, kept files included.
+        QStringList itemsDone;
+        options.itemDone = [&](const QString &item) { itemsDone << item; };
         const Restore::Result result = Restore::restore(package, options);
         QVERIFY2(result.status == Restore::Result::Done, qPrintable(result.error));
+        QCOMPARE(itemsDone.size(), ids.size());
+        QCOMPARE(QSet<QString>(itemsDone.begin(), itemsDone.end()), QSet<QString>(ids.begin(), ids.end()));
         QStringList skipped;
         for (const Restore::Skip &skip : result.skipped)
             skipped << skip.path + ": " + skip.reason;
@@ -1297,14 +1398,16 @@ private slots:
         QVERIFY(QFileInfo::exists(home + "/.local/share/icons/hicolor/256x256/apps/HEY.png"));
         steps.next();
 
-        // 4: only the plugin the user ticked is added; the one left unticked is noted.
+        // 4: only the plugin the user ticked is added; the one left unticked isn't listed as a problem.
         QVERIFY(runStep(steps));
         const RestoreSteps::Outcome plugins = steps.outcome(RestoreSteps::PluginsThemes);
-        QVERIFY(plugins.notes.contains("clock wasn't added: you left it unticked."));
+        QVERIFY(!plugins.failed.join('\n').contains("clock") && !plugins.missingIds.contains("plugin:clock"));
         QVERIFY(readFile(fake + "/log").contains("omarchy-plugin-add https://example.com/weather.git --yes\n"));
         QVERIFY(!readFile(fake + "/log").contains("clock.git"));
         QVERIFY(readFile(fake + "/log").contains("omarchy-theme-install https://example.com/tokyo.git\n"));
-        QCOMPARE(plugins.failed, QStringList({"linked was a link to /srv/themes/linked on the old computer, so it can't be brought."}));
+        // A link to a folder on the old computer can't come; that's a note, not a failure.
+        QVERIFY(plugins.failed.isEmpty());
+        QVERIFY(plugins.notes.contains("linked was a link to /srv/themes/linked on the old computer, so it can't be brought."));
         QCOMPARE(readFile(home + "/.config/omarchy/themes/mine/colors.toml"), QByteArray("accent = \"#ffffff\"\n"));
         steps.next();
 
@@ -1314,6 +1417,8 @@ private slots:
         QCOMPARE(steps.outcome(RestoreSteps::Settings).failed, QStringList({"hyprland.lua:3: unknown option"}));
         // The old computer's theme is switched on, made by hand and brought in step 4.
         QVERIFY(readFile(fake + "/log").contains("omarchy-theme-set mine\n"));
+        QVERIFY(readFile(fake + "/log").contains("omarchy-icons-set arcade\n"));
+        QVERIFY(steps.outcome(RestoreSteps::Settings).notes.filter("icon set").isEmpty());
         QCOMPARE(readFile(home + "/.config/app/settings.conf"), QByteArray("x=1\n"));
         steps.revertSettings();
         QCOMPARE(readFile(home + "/.config/app/settings.conf"), QByteArray("omarchy default\n"));
@@ -1415,7 +1520,7 @@ private slots:
         qputenv("PATH", path);
     }
 
-    void restoreStepsStopOnAUsedComputerOrAnotherVersion() {
+    void restoreStepsWarnOnAUsedComputerAndStopOnAnotherVersion() {
         QTemporaryDir dir;
         const QByteArray path = qgetenv("PATH");
         QStringList items;
@@ -1427,7 +1532,9 @@ private slots:
         QString error;
         QVERIFY(steps.start(index, items, &error));
         QVERIFY(runStep(steps));
-        QCOMPARE(steps.outcome(RestoreSteps::Check).failed, QStringList({"Files in ~/Documents"}));
+        // A computer in use is a warning: Next doesn't go past it, Restore anyway does, and the report keeps what was found.
+        QCOMPARE(steps.outcome(RestoreSteps::Check).failed, QStringList({"Files in ~/Documents (1 files)"}));
+        QVERIFY(steps.outcome(RestoreSteps::Check).inUse);
         steps.next();
         QCOMPARE(steps.step(), RestoreSteps::Check);
 
@@ -1435,6 +1542,16 @@ private slots:
         write(fake + "/version", "5.0\n");
         QVERIFY(runStep(steps));
         QVERIFY(steps.outcome(RestoreSteps::Check).error.startsWith("This package was made on Omarchy 4.6.1, and can't be restored onto Omarchy 5.0."));
+        // Another version can't be gone past; a computer in use can.
+        steps.restoreAnyway();
+        QCOMPARE(steps.step(), RestoreSteps::Check);
+        write(fake + "/version", "4.6.1\n");
+        put(home, "Documents/cv.pdf", "mine");
+        QVERIFY(runStep(steps));
+        steps.restoreAnyway();
+        QCOMPARE(steps.step(), RestoreSteps::Snapshot);
+        QVERIFY(steps.outcome(RestoreSteps::Check).ok);
+        QVERIFY(steps.outcome(RestoreSteps::Check).notes.join('\n').contains("already in use (Files in ~/Documents (1 files))"));
         qputenv("PATH", path);
     }
 
@@ -1558,14 +1675,24 @@ private slots:
         put(dir.path(), ".claude/projects/p/s.jsonl", "{}");
         put(dir.path(), ".config/chromium/Default/History", QByteArray(2 << 20, 'h'));
         QCOMPARE(Restore::usedSigns(dir.path(), {"steam"}),
-                 QStringList({"Files in ~/Documents", "Claude Code history", "Browser data in ~/.config/chromium",
+                 QStringList({"Files in ~/Documents (1 files)", "Claude Code history", "Browser data in ~/.config/chromium",
                               "1 packages installed beyond Omarchy's own"}));
+        // Omamove itself and the package being opened are expected on the new computer, wherever they are.
+        put(dir.path(), "Downloads/omamove", "binary");
+        put(dir.path(), "Downloads/omarchy-2026.omamove", "index");
+        put(dir.path(), "Downloads/omarchy-2026.omamove.001", "part");
+        QVERIFY(!Restore::usedSigns(dir.path(), {}, false, {dir.filePath("Downloads/omamove"), dir.filePath("Downloads/omarchy-2026.omamove")})
+                     .join('\n').contains("Downloads"));
+        put(dir.path(), "Downloads/screenshot.png", "png");
+        QVERIFY(Restore::usedSigns(dir.path(), {}, false, {dir.filePath("Downloads/omamove"), dir.filePath("Downloads/omarchy-2026.omamove")})
+                    .contains("Files in ~/Downloads (1 files)"));
+        QDir(dir.filePath("Downloads")).removeRecursively();
 
         // In Omarchy Sandbox, its shared folder and the packages it borrows don't count; the rest still does.
         put(dir.path(), "Sandbox/package.omamove", "x");
         QCOMPARE(Restore::usedSigns(dir.path(), {"steam"}, true),
-                 QStringList({"Files in ~/Documents", "Claude Code history", "Browser data in ~/.config/chromium"}));
-        QVERIFY(Restore::usedSigns(dir.path(), {}).contains("Files in ~/Sandbox"));
+                 QStringList({"Files in ~/Documents (1 files)", "Claude Code history", "Browser data in ~/.config/chromium"}));
+        QVERIFY(Restore::usedSigns(dir.path(), {}).contains("Files in ~/Sandbox (1 files)"));
         QVERIFY(write(dir.filePath("cmdline"), "console=ttyS0 quiet rw sbuser=anna sbdisk=1\n"));
         QVERIFY(Restore::inSandbox(dir.filePath("cmdline")));
         QVERIFY(write(dir.filePath("cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/mapper/root rw\n"));
@@ -1716,6 +1843,8 @@ private slots:
             for (const char *key : {"label", "app"})
                 if (const QString text = entry.toObject().value(key).toString(); !text.isEmpty())
                     used.insert(text, false);
+        for (const QJsonValue &name : catalogue.value("fileNames").toObject())
+            used.insert(name.toString(), false);
         const QJsonObject english = readCatalog(sources + "/i18n/en.json");
         for (auto it = used.begin(); it != used.end(); ++it) {
             const QJsonValue value = english.value(it.key());
@@ -1845,14 +1974,79 @@ private slots:
         QCOMPARE(restore.step(), int(RestoreSteps::Apps));
 
         shot(window, "r3-apps");
-        // The apps' checklist: Space unticks the first line, the repository packages.
-        QCOMPARE(restore.checklist().value(0).toMap().value("id").toString(), QString("reinstall.repo"));
+        // The apps' checklist: each app by its launcher name, then web apps, then each source's
+        // command-line tools under one row.
+        const auto rowIds = [&] {
+            QStringList ids;
+            for (const QVariant &row : restore.checklist())
+                ids << row.toMap().value("id").toString();
+            return ids;
+        };
+        // git is on this computer already, so it's under the last row, closed and not ticked.
+        QCOMPARE(rowIds(), QStringList({"app:org.example.App", "app:steam", "webapp:HEY", "tools:repo", "app:ghost", "app:htop",
+                                        "tools:aur", "app:yay-thing", "here:2", "app:git"}));
+        QVERIFY(!restore.items().contains("app:git"));
+        QCOMPARE(restore.checklist().value(1).toMap().value("label").toString(), QString("Steam"));
+        auto *checklist = window->findChild<QObject *>("checklist");
+        QCOMPARE(checklist->property("count").toInt(), 6);  // the tools wait inside their closed rows
+        // Space unticks Steam; on the tools row it unticks every tool, and Right shows them.
+        QTest::keyClick(window, Qt::Key_Down);
         QTest::keyClick(window, Qt::Key_Space);
-        QVERIFY(!restore.checklist().value(0).toMap().value("ticked").toBool());
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(!restore.items().contains("app:steam"));
+        QVERIFY(!restore.items().contains("app:ghost") && !restore.items().contains("app:htop"));
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(checklist->property("count").toInt(), 8);
+        // What's here already opens to show each, with nothing to tick and no tags; Space does nothing.
+        for (int i = 0; i < 4; ++i)
+            QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(checklist->property("count").toInt(), 9);
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(!restore.items().contains("app:git"));
+        {
+            QQuickItem *git = nullptr;
+            QMetaObject::invokeMethod(checklist, "itemAt", Q_RETURN_ARG(QQuickItem *, git), Q_ARG(int, 8));
+            QVERIFY(git);
+            for (QQuickItem *child : git->findChildren<QQuickItem *>())
+                if (child->property("kind").toString() == QLatin1String("hardware"))
+                    QVERIFY(!child->isVisible());
+        }
+        shot(window, "r3-apps-here");
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_COMPARE(checklist->property("count").toInt(), 8);
+        for (int i = 0; i < 4; ++i)
+            QTest::keyClick(window, Qt::Key_Up);
+        // One tool ticked again leaves its row half-ticked.
+        restore.setTicked("app:ghost", true);
+        QVERIFY(restore.checklist().value(3).toMap().value("partial").toBool());
         QCOMPARE(item(window->contentItem(), "sudoPassword")->property("text").toString(), QString());
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        // The list follows the keyboard: in a short window, Down to the last row scrolls it into view.
+        const QSize size = window->size();
+        window->resize(size.width(), 330);
+        for (int i = 0; i < 3; ++i)
+            QTest::keyClick(window, Qt::Key_Down);
+        QQuickItem *last = nullptr;
+        QMetaObject::invokeMethod(checklist, "itemAt", Q_RETURN_ARG(QQuickItem *, last), Q_ARG(int, 6));
+        QVERIFY(last);
+        QTRY_VERIFY(last->mapToScene(QPointF(0, last->height())).y() <= window->height());
+        window->resize(size);
+        QTest::keyClick(window, Qt::Key_Up);
+        QTest::keyClick(window, Qt::Key_Up);
+        QTest::keyClick(window, Qt::Key_Up);
+        shot(window, "r3-apps-result");
+        // Only what stayed ticked is installed.
         QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-add"));
+        QVERIFY(readFile(fake + "/log").contains("omarchy-pkg-aur-add yay-thing"));
+        // Each ticked row says whether it arrived: ghost isn't in the repositories, so its tools row is marked too.
+        QCOMPARE(restore.outcomes().value(RestoreSteps::Apps).toMap().value("missingIds").toStringList(), QStringList{"app:ghost"});
+        // A package that is neither an app nor a command isn't a row and isn't installed, only listed.
+        QVERIFY(restore.outcomes().value(RestoreSteps::Apps).toMap().value("notes").toStringList().join('\n').contains("linux-firmware"));
+        QVERIFY(!readFile(fake + "/log").contains("linux-firmware"));
         QTest::keyClick(window, Qt::Key_Return);
 
         shot(window, "r3-apps-done");
@@ -1867,9 +2061,19 @@ private slots:
             if (row.toMap().value("id") == "omarchy.monitors")
                 monitorsTicked = row.toMap().value("ticked").toBool();
         QVERIFY(!monitorsTicked);
+        // Ticking a file ticks the ones it needs; unticking it leaves them.
+        restore.setTicked("omarchy.state", false);
+        restore.setTicked("omarchy.monitors", true);
+        QVERIFY(restore.items().contains("omarchy.state"));
+        restore.setTicked("omarchy.monitors", false);
+        QVERIFY(restore.items().contains("omarchy.state") && !restore.items().contains("omarchy.monitors"));
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
         QVERIFY(!QFileInfo::exists(home + "/.config/hypr/monitors.lua"));
+        // Each ticked row was called done as its files were, and the unticked one wasn't.
+        QTRY_VERIFY(!restore.doneItems().isEmpty());
+        for (const QVariant &row : restore.checklist())
+            QCOMPARE(restore.doneItems().contains(row.toMap().value("id").toString()), row.toMap().value("ticked").toBool());
         QTest::keyClick(window, Qt::Key_Return);
 
         QTest::keyClick(window, Qt::Key_Return);  // personal files
@@ -1948,6 +2152,8 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
+        // A screenshot taken on the new computer before restoring.
+        put(home, "Pictures/Screenshots/shot.png", "png");
         // Opening asks for the password first; a wrong one says so and lets you try again.
         restore->openPath(index);
         QVERIFY(restore->needsPassword());
@@ -1965,13 +2171,16 @@ private slots:
         // Then the check runs, and the Secrets step has the secret to tick.
         const auto finished = [&] { return restore->outcomes().value(restore->step()).toMap().value("finished").toBool(); };
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
-        QVERIFY2(restore->outcomes().value(0).toMap().value("ok").toBool(),
-                 qPrintable(restore->outcomes().value(0).toMap().value("error").toString()));
         QVERIFY(restore->packageFacts().value("encrypted").toBool());
+        // The screenshot makes this a computer in use: a warning, and G restores anyway.
+        QVERIFY(restore->outcomes().value(0).toMap().value("inUse").toBool());
+        QTRY_VERIFY(item(window->contentItem(), "restoreAnywayButton")->isVisible());
+        shot(window, "r1-in-use");
+        QTest::keyClick(window, Qt::Key_G);
+        QCOMPARE(restore->step(), int(RestoreSteps::Snapshot));
+        QVERIFY(restore->outcomes().value(0).toMap().value("ok").toBool());
 
         // Closed after the check, it asks again when carrying on: the password is never saved.
-        restore->next();
-        QCOMPARE(restore->step(), int(RestoreSteps::Snapshot));
         QVERIFY(!readFile(home + "/.local/state/omamove/restore/session.json").contains("AGE-SECRET-KEY"));
         RestoreFlow again(nullptr, home, dir.filePath("omarchy"), dir.filePath("skel"));
         QVERIFY(again.canResume());
@@ -1995,6 +2204,16 @@ private slots:
         for (const QVariant &row : again.checklist())
             secretIds << row.toMap().value("id").toString();
         QCOMPARE(secretIds, QStringList({"secrets.ssh", "secret.keyring", "browsers.chromium-family.secrets"}));
+        // Sign-ins start unticked: signing in again is the safer default. Keys and the keyring are ticked.
+        const auto tickedRow = [&](const QString &id) {
+            for (const QVariant &row : again.checklist())
+                if (row.toMap().value("id") == id)
+                    return row.toMap().value("ticked").toBool();
+            return false;
+        };
+        QVERIFY(tickedRow("secrets.ssh") && tickedRow("secret.keyring"));
+        QVERIFY(!tickedRow("browsers.chromium-family.secrets"));
+        again.setTicked("browsers.chromium-family.secrets", true);
         again.run();
         QTRY_VERIFY_WITH_TIMEOUT(againFinished(), 30000);
         QCOMPARE(readFile(home + "/.ssh/id_ed25519"), QByteArray("secret\n"));
@@ -2030,6 +2249,11 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         put(dir.filePath("home"), "Documents/letter.txt", "dear");
+        put(dir.filePath("omarchy/config"), "hypr/input.lua", "kb_layout = us\n");
+        put(dir.filePath("home"), ".config/hypr/input.lua", "kb_layout = us,de\n");
+        put(dir.filePath("home"), ".config/hypr/my-rules.lua", "windowrule = float\n");
+        put(dir.filePath("omarchy/config"), "hypr/hyprland.lua", "-- Omarchy's\n");
+        put(dir.filePath("home"), ".config/hypr/hyprland.lua", "require(\"hypr.my-rules\")\n");
         Backend backend(nullptr, dir.filePath("home"), dir.filePath("omarchy"));
         RestoreFlow restore(nullptr, dir.filePath("home"), dir.filePath("omarchy"), dir.filePath("skel"));
 
@@ -2077,6 +2301,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_E);
         QVERIFY(backend.model()->encrypted());
         QTRY_VERIFY(item(window->contentItem(), "password")->isVisible());
+        shot(window, "p2-encrypt");
         QCOMPARE(blocker->property("text").toString(), QString("Type a password for the package."));
 
         // The Pack caption reads on the accent: black on the fallback yellow.
@@ -2087,6 +2312,59 @@ private slots:
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
         shot(window, "p2-choose");
+        // Omarchy's settings show each changed file by name, with how much changed.
+        QAbstractItemModel *model = backend.model();
+        QStringList omarchy;
+        for (int row = 0; row < model->rowCount(); ++row)
+            if (model->data(model->index(row, 0), PackModel::LabelRole).toString() == QLatin1String("Omarchy & Hyprland")) {
+                backend.model()->setExpanded(row, true);
+                for (int child = row + 1; child < model->rowCount() && model->data(model->index(child, 0), PackModel::DepthRole).toInt() > 0; ++child)
+                    omarchy << model->data(model->index(child, 0), PackModel::LabelRole).toString() + " | "
+                                   + model->data(model->index(child, 0), PackModel::DetailRole).toString();
+            }
+        QCOMPARE(omarchy, QStringList({"Keyboard, mouse & touchpad | hypr/input.lua, 2 lines changed",
+                                       "Hyprland's main settings | hypr/hyprland.lua, 2 lines changed",
+                                       "hypr/my-rules.lua | added by you, needed by hypr/hyprland.lua"}));
+        // Ticking hyprland.lua ticks the file it loads; that one can still be unticked alone.
+        const auto rowLabelled = [&](const QString &label) {
+            for (int row = 0; row < model->rowCount(); ++row)
+                if (model->data(model->index(row, 0), PackModel::LabelRole).toString() == label)
+                    return row;
+            return -1;
+        };
+        const int hyprland = rowLabelled("Hyprland's main settings"), rules = rowLabelled("hypr/my-rules.lua");
+        backend.model()->toggle(hyprland);
+        backend.model()->toggle(rules);
+        QCOMPARE(model->data(model->index(rules, 0), PackModel::CheckRole).toInt(), 0);
+        backend.model()->toggle(hyprland);
+        QCOMPARE(model->data(model->index(hyprland, 0), PackModel::CheckRole).toInt(), 2);
+        QCOMPARE(model->data(model->index(rules, 0), PackModel::CheckRole).toInt(), 2);
+        shot(window, "p2-choose-omarchy");
+        // A settings file can be looked at first: only Omarchy's files, read when asked.
+        const int input = rowLabelled("Keyboard, mouse & touchpad");
+        QCOMPARE(backend.model()->preview(input), QString("kb_layout = us,de"));
+        QCOMPARE(backend.model()->preview(rowLabelled("Omarchy & Hyprland")), QString());
+        // V shows it for the selected row, the preview follows the keyboard, and Esc only closes it.
+        auto *list = item(window->contentItem(), "itemList");
+        auto *panel = item(window->contentItem(), "filePreview");
+        list->setProperty("currentIndex", input);
+        list->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_V);
+        QTRY_VERIFY(panel->isVisible());
+        shot(window, "p2-preview");
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(panel->property("visible").toBool(), true);
+        QCOMPARE(list->property("currentIndex").toInt(), hyprland);
+        const auto panelText = [&] {
+            for (QQuickItem *child : panel->childItems())
+                if (child->property("text").isValid())
+                    return child->property("text").toString();
+            return QString();
+        };
+        QCOMPARE(panelText(), QString("require(\"hypr.my-rules\")"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!panel->isVisible());
+        QCOMPARE(backend.page(), QString("choose"));
         if (!qEnvironmentVariableIsEmpty("OMAMOVE_SHOTS")) {
             // Only to look at: the packing screen, then how it ended.
             backend.pack();

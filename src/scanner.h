@@ -20,8 +20,11 @@ struct Item {
     QString travel;     // "copy" or "secret"
     bool hardware = false;
     bool rewrite = false;   // may hold the home path in text (§7.4)
-    bool changed = false;   // differs from Omarchy's default, or has none (§6.2)
     bool large = false;
+    // A file of its own row (Omarchy & Hyprland): how many lines differ from Omarchy's
+    // copy, or 0 for a file Omarchy doesn't ship; -1 for every other item.
+    int differs = -1;
+    QStringList needs;  // ids of the user's own files this one loads (hyprland.lua's require), to tick with it
     qint64 size = 0;
     int files = 0;
     QStringList paths;  // the files, relative to home, for catalogue items

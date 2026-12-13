@@ -269,6 +269,19 @@ Result restore(const PackageReader::Package &package, const Options &options)
         wanted << member;
         total += member.value("size").toInteger();
     }
+    // Files left per item, so each item can be called done as its last one is dealt with.
+    const QJsonArray items = package.manifest.value("items").toArray();
+    QHash<int, int> left;
+    for (const QJsonObject &member : std::as_const(wanted))
+        ++left[member.value("item").toInt()];
+    const auto itemDone = [&](int index) {
+        if (options.itemDone)
+            options.itemDone(items.at(index).toObject().value("id").toString());
+    };
+    for (auto it = chosen.constBegin(); it != chosen.constEnd(); ++it)
+        if (!left.contains(it.key()))
+            itemDone(it.key());  // nothing of it to write
+
     if (!PackageWriter::hasRoomFor(home, total)) {
         result.error = tr("There isn't enough free space in the home folder.");
         return result;
@@ -325,6 +338,9 @@ Result restore(const PackageReader::Package &package, const Options &options)
         const qint64 size = member.value("size").toInteger();
         const auto next = [&] {
             done += size;
+            const int index = member.value("item").toInt();
+            if (--left[index] == 0)
+                itemDone(index);
             if (options.progress && !options.progress(done, total)) {
                 result.status = Result::Cancelled;
                 return false;
@@ -557,16 +573,26 @@ bool inSandbox(const QString &cmdline)
     return std::any_of(words.begin(), words.end(), [](const QByteArray &word) { return word.startsWith("sbuser="); });
 }
 
-QStringList usedSigns(const QString &home, const QStringList &packagesBeyond, bool sandbox)
+QStringList usedSigns(const QString &home, const QStringList &packagesBeyond, bool sandbox, const QStringList &ignore)
 {
     QStringList signs;
-    // Personal folders with something in them. Omarchy makes ~/Work and its tries/ itself.
+    const auto ignored = [&](const QString &path) {
+        return std::any_of(ignore.cbegin(), ignore.cend(), [&](const QString &prefix) { return !prefix.isEmpty() && path.startsWith(prefix); });
+    };
+    // Personal folders with something in them, counted so a lone screenshot reads as one.
+    // Omarchy makes ~/Work and its tries/ itself.
     for (const QFileInfo &folder : QDir(home).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
         if (sandbox && folder.fileName() == QLatin1String("Sandbox"))
             continue;
         QDirIterator files(folder.filePath(), QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
-        if (files.hasNext())
-            signs << tr("Files in %1").arg(QStringLiteral("~/") + folder.fileName());
+        int count = 0;
+        constexpr int most = 1000;  // enough to say "a lot" without walking a whole disk
+        while (files.hasNext() && count < most)
+            count += !ignored(files.next());
+        if (count >= most)
+            signs << tr("Files in %1 (more than %L2)").arg(QStringLiteral("~/") + folder.fileName()).arg(most);
+        else if (count > 0)
+            signs << tr("Files in %1 (%Ln files)", nullptr, count).arg(QStringLiteral("~/") + folder.fileName());
     }
     const auto hasFiles = [&](const QString &rel) {
         return QDirIterator(home + '/' + rel, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories).hasNext();
