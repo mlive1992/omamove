@@ -17,6 +17,7 @@ struct Item {
     QString group;
     QString app;        // the app a sub-item belongs to ("Claude Code"), or empty
     QString label;
+    QString hint;       // what the row holds, in plain words; its preview lists it
     QString travel;     // "copy" or "secret"
     bool hardware = false;
     bool rewrite = false;   // may hold the home path in text (§7.4)

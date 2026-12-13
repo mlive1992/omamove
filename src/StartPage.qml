@@ -77,10 +77,9 @@ Item {
         }
     }
 
-    // A readable column, centred when the window is wider than it.
+    // A readable column, in the middle of the page while it fits.
     ColumnLayout {
-        anchors.top: parent.top
-        anchors.topMargin: win.gap * 1.6
+        y: Math.max(win.gap * 1.6, Math.round((parent.height - height) / 2))
         width: Math.min(parent.width - win.gap * 3.2, win.textSize * 78)
         x: Math.round((parent.width - width) / 2)
         spacing: win.gap

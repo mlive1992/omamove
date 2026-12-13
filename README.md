@@ -30,7 +30,7 @@ cmake --install build --prefix ~/.local
 | `↑` `↓` | Move through the list |
 | `Space` | Tick or untick the selected line |
 | `←` `→` | Close or open a group |
-| `V` | Show or hide a settings file's first lines |
+| `V` | Look inside the selected settings row |
 | `S` | Choose where to save the package; while restoring, skip the rest of a step |
 | `E` | Turn encryption on or off |
 | `Ctrl+Enter` | Pack |

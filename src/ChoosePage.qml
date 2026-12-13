@@ -107,6 +107,8 @@ Item {
                 model: packModel
                 focus: backend.page === "choose"
                 keyNavigationEnabled: false
+                // Rows move under a still pointer while scrolling, so a preview it opened goes.
+                onContentYChanged: if (!page.previewByKey && page.previewRow >= 0) page.showPreview(-1, false)
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar {}
 
@@ -143,6 +145,8 @@ Item {
                     required property int total
 
                     readonly property bool group: kind === "group"
+                    // A row scrolled out of the list takes its preview with it.
+                    Component.onDestruction: if (!page.previewByKey && page.previewRow === row.index) page.showPreview(-1, false)
                     width: ListView.view.width
                     // Read out as a tick box with its name; a 🔒 item says why it can't be ticked yet.
                     Accessible.role: Accessible.CheckBox
@@ -167,15 +171,18 @@ Item {
                         id: hover
                         anchors.fill: parent
                         hoverEnabled: true
+                        // A preview the pointer opened goes once the pointer leaves its row, whichever
+                        // row it moved to first.
                         onContainsMouseChanged: {
                             if (containsMouse) {
                                 hoverTimer.row = row.index
                                 hoverTimer.restart()
-                            } else if (hoverTimer.row === row.index) {
-                                hoverTimer.stop()
-                                if (!page.previewByKey && page.previewRow === row.index)
-                                    page.showPreview(-1, false)
+                                return
                             }
+                            if (hoverTimer.row === row.index)
+                                hoverTimer.stop()
+                            if (!page.previewByKey && page.previewRow === row.index)
+                                page.showPreview(-1, false)
                         }
                         onClicked: {
                             list.currentIndex = row.index
@@ -227,7 +234,11 @@ Item {
                         }
                         Label {
                             visible: row.detail !== ""
+                            // Shortened before it pushes the counts and sizes out of the row.
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: implicitWidth
                             text: row.detail
+                            elide: Text.ElideRight
                             color: win.dim
                             font.pixelSize: win.smallSize
                         }

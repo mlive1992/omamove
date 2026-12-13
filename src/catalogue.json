@@ -59,10 +59,12 @@
     { "id": "omarchy.hooks", "group": "omarchy", "label": "Hooks", "travel": "copy", "defaults": true, "perFile": true, "rewrite": true,
       "include": [".config/omarchy/hooks"] },
     { "id": "omarchy.state", "group": "omarchy", "label": "Theme, icons, font, toggles & defaults", "travel": "copy", "rewrite": true,
+      "hint": "your switches, default agent and dictation, weather place, font choice and icon drawings",
       "include": [".local/state/omarchy/settings", ".local/state/omarchy/toggles", ".config/omarchy/themed", ".config/omarchy/defaults", ".config/uwsm",
                   ".config/fontconfig", ".config/omarchy/icons"],
       "exclude": [".config/fontconfig/*.broken.*"] },
     { "id": "omarchy.backgrounds", "group": "omarchy", "label": "Backgrounds & fonts", "travel": "copy",
+      "hint": "wallpapers and fonts you added",
       "include": [".config/omarchy/backgrounds", ".local/share/fonts"] },
 
     { "id": "apps.terminals", "group": "apps", "label": "Ghostty · Alacritty · Kitty · Foot", "travel": "copy", "defaults": true,
@@ -151,7 +153,16 @@
     ".config/omarchy/branding/screensaver.txt": "Screensaver text",
     ".config/omarchy/keyboard-layouts": "Keyboard layouts",
     ".config/fcitx5/config": "Input method",
-    ".config/fcitx5/profile": "Input method languages"
+    ".config/fcitx5/profile": "Input method languages",
+    ".local/state/omarchy/settings": "Settings",
+    ".local/state/omarchy/toggles": "Switches",
+    ".config/omarchy/themed": "Your templates",
+    ".config/omarchy/defaults": "Defaults",
+    ".config/uwsm": "Session",
+    ".config/fontconfig": "Font choice",
+    ".config/omarchy/icons": "Icon drawings",
+    ".config/omarchy/backgrounds": "Wallpapers",
+    ".local/share/fonts": "Fonts"
   },
   "known": [
     ".config/omarchy/plugins", ".config/omarchy/themes", ".config/omarchy/icons",

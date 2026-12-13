@@ -198,7 +198,7 @@ ApplicationWindow {
                     { keys: "↑ ↓", action: qsTr("Move through the list") },
                     { keys: "Space", action: qsTr("Tick or untick the selected line") },
                     { keys: "← →", action: qsTr("Close or open a group") },
-                    { keys: "V", action: qsTr("Show or hide a settings file's first lines") },
+                    { keys: "V", action: qsTr("Look inside the selected settings row") },
                     { keys: "S", action: qsTr("Choose where to save the package") },
                     { keys: "E", action: qsTr("Turn encryption on or off") },
                     { keys: "Ctrl+Enter", action: qsTr("Pack") },

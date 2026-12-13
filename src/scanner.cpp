@@ -173,6 +173,7 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
         item.group = entry.value("group").toString();
         item.app = entry.value("app").toString();
         item.label = entry.value("label").toString();
+        item.hint = entry.value("hint").toString();
         item.travel = entry.value("travel").toString();
         item.hardware = entry.value("hardware").toBool();
         item.rewrite = entry.value("rewrite").toBool();

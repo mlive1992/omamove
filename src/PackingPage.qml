@@ -96,7 +96,8 @@ Item {
                 // A readable column, centred when the window is wider than it.
                 width: Math.min(scroll.availableWidth - win.gap * 3.2, win.textSize * 78)
                 x: Math.round((scroll.availableWidth - width) / 2)
-                y: win.gap * 1.4
+                // In the middle of the page while it fits, from the top once it doesn't.
+                y: Math.max(win.gap * 1.4, Math.round((scroll.availableHeight - height) / 2))
                 spacing: win.gap * 0.8
 
                 Label {

@@ -1840,7 +1840,7 @@ private slots:
         for (const QJsonValue &group : catalogue.value("groups").toArray())
             used.insert(group.toObject().value("label").toString(), false);
         for (const QJsonValue &entry : catalogue.value("entries").toArray())
-            for (const char *key : {"label", "app"})
+            for (const char *key : {"label", "app", "hint"})
                 if (const QString text = entry.toObject().value(key).toString(); !text.isEmpty())
                     used.insert(text, false);
         for (const QJsonValue &name : catalogue.value("fileNames").toObject())
@@ -2254,6 +2254,12 @@ private slots:
         put(dir.filePath("home"), ".config/hypr/my-rules.lua", "windowrule = float\n");
         put(dir.filePath("omarchy/config"), "hypr/hyprland.lua", "-- Omarchy's\n");
         put(dir.filePath("home"), ".config/hypr/hyprland.lua", "require(\"hypr.my-rules\")\n");
+        put(dir.filePath("home"), ".local/state/omarchy/toggles/screensaver-off", "");
+        put(dir.filePath("home"), ".local/state/omarchy/toggles/hypr/bar-glassy.lua", "x\n");
+        put(dir.filePath("home"), ".local/state/omarchy/current/theme.name", "gruvbox\n");
+        put(dir.filePath("home"), ".config/omarchy/backgrounds/gruvbox/a.jpg", "jpeg");
+        put(dir.filePath("home"), ".config/omarchy/backgrounds/gruvbox/b.jpg", "jpeg");
+        put(dir.filePath("home"), ".local/share/fonts/Peyda/Peyda-Bold.ttf", "font");
         Backend backend(nullptr, dir.filePath("home"), dir.filePath("omarchy"));
         RestoreFlow restore(nullptr, dir.filePath("home"), dir.filePath("omarchy"), dir.filePath("skel"));
 
@@ -2282,6 +2288,7 @@ private slots:
         QCOMPARE(font.family(), QString("monospace"));
         QCOMPARE(font.pixelSize(), theme.textSize());
 
+        shot(window, "p1-start");
         // P scans, and the list takes the keyboard.
         QTest::keyClick(window, Qt::Key_P);
         QTRY_COMPARE_WITH_TIMEOUT(backend.page(), QString("choose"), 30000);
@@ -2324,7 +2331,9 @@ private slots:
             }
         QCOMPARE(omarchy, QStringList({"Keyboard, mouse & touchpad | hypr/input.lua, 2 lines changed",
                                        "Hyprland's main settings | hypr/hyprland.lua, 2 lines changed",
-                                       "hypr/my-rules.lua | added by you, needed by hypr/hyprland.lua"}));
+                                       "hypr/my-rules.lua | added by you, needed by hypr/hyprland.lua",
+                                       "Theme, icons, font, toggles & defaults | your switches, default agent and dictation, weather place, font choice and icon drawings",
+                                       "Backgrounds & fonts | wallpapers and fonts you added"}));
         // Ticking hyprland.lua ticks the file it loads; that one can still be unticked alone.
         const auto rowLabelled = [&](const QString &label) {
             for (int row = 0; row < model->rowCount(); ++row)
@@ -2365,14 +2374,40 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!panel->isVisible());
         QCOMPARE(backend.page(), QString("choose"));
+
+        // The two rows of whole folders say what they hold, and their preview lists it.
+        const int state = rowLabelled("Theme, icons, font, toggles & defaults");
+        const int backgrounds = rowLabelled("Backgrounds & fonts");
+        QCOMPARE(model->data(model->index(backgrounds, 0), PackModel::DetailRole).toString(), QString("wallpapers and fonts you added"));
+        QCOMPARE(backend.model()->preview(state), QString("Theme gruvbox, icon set papercraft\nSwitches, 2 bytes: bar glassy, screensaver off"));
+        QCOMPARE(backend.model()->preview(backgrounds), QString("Wallpapers, 8 bytes: a, b\nFonts, 4 bytes: Peyda Bold"));
+
+        // The pointer opens a preview after a moment, and it goes once the pointer leaves the
+        // row, even across a row with none of its own and straight out of the list.
+        const auto centre = [&](int row) {
+            QQuickItem *at = nullptr;
+            QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, at), Q_ARG(int, row));
+            return at ? at->mapToScene(QPointF(at->width() / 2, at->height() / 2)).toPoint() : QPoint();
+        };
+        QTest::mouseMove(window, centre(input));
+        QTRY_VERIFY(panel->isVisible());
+        QCOMPARE(panelText(), QString("kb_layout = us,de"));
+        QTest::mouseMove(window, centre(rowLabelled("Omarchy & Hyprland")));
+        QTest::mouseMove(window, QPoint(window->width() - 10, window->height() / 2));
+        QTRY_VERIFY(!panel->isVisible());
+        QTest::qWait(800);
+        QVERIFY(!panel->isVisible());
+        QTest::mouseMove(window, centre(backgrounds));
+        QTRY_VERIFY(panel->isVisible());
+        shot(window, "p2-preview-contents");
+        QTest::mouseMove(window, QPoint(window->width() - 10, window->height() / 2));
+        QTRY_VERIFY(!panel->isVisible());
         if (!qEnvironmentVariableIsEmpty("OMAMOVE_SHOTS")) {
             // Only to look at: the packing screen, then how it ended.
             backend.pack();
             shot(window, "p3-packing");
             QTRY_COMPARE_WITH_TIMEOUT(backend.page(), QString("packed"), 30000);
             shot(window, "p3-packed");
-            backend.backToStart();
-            shot(window, "p1-start");
             QCoreApplication::removeTranslator(&translator);
             return;
         }

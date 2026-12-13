@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QLocale>
 #include <QJsonArray>
 #include <QJsonDocument>
 
@@ -29,6 +30,7 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
                             const SystemFacts::Lists &lists, const QString &noted, const QString &home)
 {
     m_home = home;
+    m_names = catalogue.value(QStringLiteral("fileNames")).toObject();
     QList<Entry> entries;
     for (const Scanner::Item &item : items) {
         Entry entry;
@@ -172,7 +174,7 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
                 row.entries = {i};
                 const bool alone = parent == headerRow && grouped && !item.app.isEmpty();
                 row.label = alone ? item.app : item.label;
-                row.detail = alone ? item.label : grouped ? QString() : entries[i].detail;
+                row.detail = alone ? item.label : grouped ? item.hint : entries[i].detail;
                 rows << row;
             }
         }
@@ -339,6 +341,8 @@ QString PackModel::preview(int row) const
     if (row < 0 || row >= m_rows.size() || m_rows[row].kind != QLatin1String("item"))
         return {};
     const Scanner::Item &item = m_entries[m_rows[row].entry].item;
+    if (item.differs < 0 && !item.hint.isEmpty())
+        return contents(item);
     if (item.differs < 0 || item.paths.size() != 1)
         return {};
     // Read only when asked, and only the start: a preview, not the file.
@@ -360,6 +364,67 @@ QString PackModel::preview(int row) const
         lines.removeLast();
     if (cut)
         lines << QStringLiteral("…");
+    return lines.join('\n');
+}
+
+// A row of several folders, one line each: its plain name, size, and what's in it by name,
+// or by subfolder with a count when there are many files.
+QString PackModel::contents(const Scanner::Item &item) const
+{
+    QStringList roots;
+    QHash<QString, QStringList> below;
+    QHash<QString, qint64> sizes;
+    for (const QString &path : item.paths) {
+        QString root;
+        for (auto it = m_names.begin(); it != m_names.end(); ++it)
+            if (path.startsWith(it.key() + '/') && it.key().size() > root.size())
+                root = it.key();
+        if (root.isEmpty())
+            root = QFileInfo(path).path();
+        if (!below.contains(root))
+            roots << root;
+        below[root] << path.mid(root.size() + 1);
+        sizes[root] += QFileInfo(m_home + '/' + path).size();
+    }
+    const auto plain = [](QString name) { return QFileInfo(name).completeBaseName().replace('-', ' ').replace('_', ' '); };
+    QStringList lines;
+    if (item.id == QLatin1String("omarchy.state")) {
+        const auto current = [&](const QString &file) {
+            QFile f(m_home + QStringLiteral("/.local/state/omarchy/current/") + file);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+        };
+        if (const QString theme = current(QStringLiteral("theme.name")); !theme.isEmpty()) {
+            const QString icons = current(QStringLiteral("icons.name"));
+            lines << tr("Theme %1, icon set %2").arg(theme, icons.isEmpty() ? QStringLiteral("papercraft") : icons);
+        }
+    }
+    for (const QString &root : std::as_const(roots)) {
+        const QStringList &files = below[root];
+        QStringList names;
+        for (const QString &file : files)
+            names << plain(file);
+        names.removeDuplicates();
+        names.sort(Qt::CaseInsensitive);
+        if (files.size() > 12 || names.size() < files.size()) {
+            // Too many to name, or names repeat in subfolders: count them by their first folder.
+            QMap<QString, int> counts;
+            for (const QString &file : files)
+                ++counts[file.contains('/') ? file.section('/', 0, 0) : plain(file)];
+            names.clear();
+            for (auto it = counts.begin(); it != counts.end(); ++it)
+                names << (it.value() > 1 ? tr("%1 (%2)").arg(it.key()).arg(it.value()) : it.key());
+        }
+        const int shown = 8;
+        if (names.size() > shown) {
+            const int more = int(names.size()) - shown;
+            names.resize(shown);
+            names << tr("%Ln more", nullptr, more);
+        }
+        const QString name = m_names.value(root).toString();
+        lines << tr("%1, %2: %3").arg(name.isEmpty() ? root : translated(name),
+                                      QLocale().formattedDataSize(sizes[root], 0, QLocale::DataSizeSIFormat),
+                                      names.join(tr(", ")));
+    }
     return lines.join('\n');
 }
 

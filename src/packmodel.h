@@ -102,6 +102,8 @@ private:
     QList<Entry> m_entries;
     QList<QPair<QString, QByteArray>> m_always;  // report files packed whatever is ticked
     QString m_home;
+    QJsonObject m_names;  // the catalogue's plain names for paths
+    QString contents(const Scanner::Item &item) const;
     QList<Row> m_rows;
     bool m_encrypted = false;
 };

@@ -375,7 +375,10 @@ Item {
                     // A readable column, centred beside the steps when the window is wider than it.
                     width: Math.min(scroll.availableWidth - win.gap * 2.4, win.textSize * 64)
                     x: Math.round((scroll.availableWidth - width) / 2)
-                    y: win.gap * 1.2
+                    // Short steps (check, snapshot, finish) sit in the middle while they fit; steps
+                    // with a list stay at the top, so their heading doesn't move from step to step.
+                    readonly property bool centered: page.step === 0 || page.step === 1 || page.step === 7
+                    y: centered ? Math.max(win.gap * 1.2, Math.round((scroll.availableHeight - height) / 2)) : win.gap * 1.2
                     spacing: win.gap * 0.7
 
                     Label {
@@ -900,6 +903,7 @@ Item {
                 objectName: "passwordPanel"
                 spacing: win.gap * 0.7
 
+                Item { Layout.fillHeight: true }
                 ColumnLayout {
                     // Where the steps' column starts, so the screen doesn't shift once it opens.
                     Layout.leftMargin: Math.max(win.gap * 1.2, Math.round((passwordPanel.width - win.textSize * 64) / 2))
