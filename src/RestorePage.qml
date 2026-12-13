@@ -276,6 +276,8 @@ Item {
                             readonly property bool current: index === page.step && !restore.needsPassword
                                                             || index === 0 && restore.needsPassword
                             readonly property bool past: index < page.step && !restore.needsPassword
+                            // Done, but with something for the user: no snapshot, or things that couldn't be done.
+                            readonly property bool warn: past && (!!o.error || (o.failed || []).length > 0)
                             // Secrets with no encryption have nothing to do.
                             readonly property bool locked: index === 6 && !page.facts.encrypted && !restore.needsPassword
                             width: parent.width
@@ -293,9 +295,10 @@ Item {
                                 anchors.rightMargin: win.textSize * 0.6
                                 anchors.verticalCenter: parent.verticalCenter
                                 elide: Text.ElideRight
-                                text: (railStep.past ? "✓ " : railStep.current ? "▸ " : railStep.locked ? "🔒 " : "· ")
+                                text: (railStep.warn ? "! " : railStep.past ? "✓ " : railStep.current ? "▸ " : railStep.locked ? "🔒 " : "· ")
                                       + (railStep.index + 1).toLocaleString(Qt.locale(), 'f', 0) + " " + railStep.modelData
                                 color: railStep.current ? theme.accentForeground
+                                     : railStep.warn ? theme.colors.yellow
                                      : railStep.past ? theme.colors.green
                                      : win.dim
                                 font.weight: railStep.current ? Font.DemiBold : Font.Normal
@@ -333,7 +336,7 @@ Item {
                         Layout.fillWidth: true
                         text: page.step === 0 && page.finished && page.ok && page.facts.hostname
                               ? qsTr("%1 · %2").arg(page.facts.hostname)
-                                    .arg(page.facts.created ? page.facts.created.toLocaleDateString(Qt.locale(), Locale.ShortFormat) : restore.packageName)
+                                    .arg(page.facts.created ? page.facts.created.toLocaleDateString(Qt.locale(), "d MMM yyyy") : restore.packageName)
                               : page.headings[page.step]
                         font.pixelSize: win.titleSize
                         font.weight: Font.DemiBold
@@ -727,9 +730,9 @@ Item {
                         Fact {
                             readonly property var needs: {
                                 let all = []
-                                const snapshot = restore.outcomes[1] || {}
-                                if (snapshot.finished && !snapshot.ok)
-                                    all.push(qsTr("no safety snapshot"))
+                                // Going on without one keeps the reason, so an error means there's no snapshot.
+                                if ((restore.outcomes[1] || {}).error)
+                                    all.push(qsTr("No safety snapshot, so app installs can't be rolled back."))
                                 for (let i = 2; i < 7; ++i)
                                     all = all.concat((restore.outcomes[i] || {}).failed || [])
                                 return all
@@ -739,7 +742,7 @@ Item {
                             name: qsTr("Needs you")
                             nameTone: theme.colors.yellow
                             tone: win.dim
-                            value: needs.join(" · ")
+                            value: needs.join("\n")
                         }
                         Rectangle {
                             Layout.fillWidth: true

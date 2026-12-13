@@ -107,6 +107,7 @@ private:
 
     Outcome check();
     QString appsScript(Outcome *outcome);
+    void missing(Outcome *o, const QString &failure, const QString &name) const;
     Outcome appsResult();
     QString pluginsThemesScript(Outcome *outcome);
     Outcome pluginsThemesResult();

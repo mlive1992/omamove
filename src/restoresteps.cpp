@@ -625,6 +625,15 @@ QString RestoreSteps::appsScript(Outcome *o)
     return script.isEmpty() ? QString() : script.join('\n') + '\n';
 }
 
+// After "Skip the rest of this step", what isn't there was cut short by the user, not failed.
+void RestoreSteps::missing(Outcome *o, const QString &failure, const QString &name) const
+{
+    if (m_skip)
+        o->notes << tr("%1 wasn't added: you skipped the rest of this step.").arg(name);
+    else
+        o->failed << failure;
+}
+
 RestoreSteps::Outcome RestoreSteps::appsResult()
 {
     Outcome o;
@@ -633,22 +642,22 @@ RestoreSteps::Outcome RestoreSteps::appsResult()
     if (m_items.contains(QStringLiteral("reinstall.repo")))
         for (const QString &name : reportLines(m_package, QStringLiteral("packages.txt")))
             if (!installed.contains(name) && available.contains(name))
-                o.failed << tr("%1 couldn't be installed.").arg(name);
+                missing(&o, tr("%1 couldn't be installed.").arg(name), name);
     if (m_items.contains(QStringLiteral("reinstall.aur")))
         for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
             if (!installed.contains(name))
-                o.failed << tr("%1 couldn't be installed.").arg(name);
+                missing(&o, tr("%1 couldn't be installed.").arg(name), name);
     if (m_items.contains(QStringLiteral("reinstall.flatpak"))) {
         const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
         for (const QString &id : reportLines(m_package, QStringLiteral("flatpak.txt")))
             if (!flatpaks.contains(id))
-                o.failed << tr("%1 couldn't be installed.").arg(id);
+                missing(&o, tr("%1 couldn't be installed.").arg(id), id);
     }
     if (m_items.contains(QStringLiteral("reinstall.webapps")))
         for (const QJsonValue &value : reportJson(m_package, QStringLiteral("webapps.json"))) {
             const QString name = value.toObject().value("name").toString();
             if (!name.isEmpty() && !QFileInfo::exists(desktopFile(m_config.home, name)))
-                o.failed << tr("The web app %1 couldn't be added.").arg(name);
+                missing(&o, tr("The web app %1 couldn't be added.").arg(name), name);
         }
     o.ok = true;  // what didn't install is listed, and the restore goes on
     return o;
@@ -706,7 +715,7 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
             if (kind == QLatin1String("plugins") && !m_items.contains(QStringLiteral("plugin:") + name))
                 o.notes << tr("%1 wasn't added: you left it unticked.").arg(name);
             else
-                o.failed << tr("%1 couldn't be added from %2.").arg(name, source.value("url").toString());
+                missing(&o, tr("%1 couldn't be added from %2.").arg(name, source.value("url").toString()), name);
         }
     }
     // Made by hand: copied from the package, after the installs, which replace a folder of the same name.

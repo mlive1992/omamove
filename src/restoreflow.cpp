@@ -126,7 +126,7 @@ void RestoreFlow::skipRest()
 
 QString RestoreFlow::writeReport() const
 {
-    const QStringList titles{tr("Open and check"), tr("Safety snapshot"), tr("Apps"), tr("Plugins and themes"),
+    const QStringList titles{tr("Open & check"), tr("Safety snapshot"), tr("Apps"), tr("Plugins & themes"),
                              tr("Settings"), tr("Personal files"), tr("Secrets")};
     QStringList lines{tr("Omamove restore of %1").arg(packageName()),
                       QLocale().toString(QDateTime::currentDateTime(), QLocale::LongFormat), QString()};

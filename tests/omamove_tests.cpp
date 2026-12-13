@@ -1373,6 +1373,9 @@ private slots:
         const RestoreSteps::Outcome apps = steps.outcome(RestoreSteps::Apps);
         QVERIFY(apps.ok);
         QVERIFY(apps.notes.contains("You skipped the rest of this step."));
+        // What the skip cut short is listed as skipped, not as something that failed.
+        QVERIFY2(apps.notes.contains("steam wasn't added: you skipped the rest of this step."), qPrintable(apps.notes.join('\n')));
+        QVERIFY2(!apps.failed.contains("steam couldn't be installed."), qPrintable(apps.failed.join('\n')));
         // Nothing after the hung install ran.
         QVERIFY(!readFile(fake + "/log").contains("omarchy-webapp-install"));
         qputenv("PATH", path);

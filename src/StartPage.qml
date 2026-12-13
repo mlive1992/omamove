@@ -21,7 +21,9 @@ Item {
 
         Layout.fillWidth: true
         Layout.preferredWidth: 1
+        // As tall as its words need; the row then stretches both to the taller one, buttons level.
         Layout.fillHeight: true
+        implicitHeight: column.implicitHeight + column.anchors.margins * 2
         radius: theme.radius
         color: theme.light ? Qt.darker(theme.background, 1.02) : Qt.darker(theme.background, 1.12)
         border.color: main && enabled ? theme.accent : win.rule
@@ -30,6 +32,7 @@ Item {
         Accessible.name: way.heading
 
         ColumnLayout {
+            id: column
             anchors.fill: parent
             anchors.margins: win.gap * 1.1
             spacing: win.textSize * 0.9
@@ -98,7 +101,6 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             Layout.topMargin: win.gap * 0.4
-            Layout.preferredHeight: win.textSize * 17
             spacing: win.gap * 0.8
 
             Way {
@@ -145,9 +147,9 @@ Item {
             text: page.last.name === undefined ? qsTr("Last restore on this machine: none.")
                 : page.last.finished
                   ? qsTr("Last restore on this machine: %1, %2. Undo is available until you remove it.")
-                        .arg(page.last.name).arg(page.last.date.toLocaleDateString(Qt.locale(), Locale.ShortFormat))
+                        .arg(page.last.name).arg(page.last.date.toLocaleDateString(Qt.locale(), "d MMM yyyy"))
                   : qsTr("Last restore on this machine: %1, stopped at a step on %2.")
-                        .arg(page.last.name).arg(page.last.date.toLocaleDateString(Qt.locale(), Locale.ShortFormat))
+                        .arg(page.last.name).arg(page.last.date.toLocaleDateString(Qt.locale(), "d MMM yyyy"))
         }
     }
 }
