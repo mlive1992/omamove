@@ -3,6 +3,7 @@
 // carries on at the same step after the app closes or the machine restarts.
 #pragma once
 
+#include "askpass.h"
 #include "packagereader.h"
 #include "restore.h"
 
@@ -26,6 +27,7 @@ public:
         QString omarchyPath;  // $OMARCHY_PATH
         QString skel = QStringLiteral("/etc/skel");
         QString cmdline = QStringLiteral("/proc/cmdline");  // tells Omarchy Sandbox apart
+        QString helper = {};  // the program sudo runs for the password: this app, by default
     };
 
     // How a step went, all of it translated.
@@ -61,6 +63,15 @@ public:
     // What the move to another home changes, found by the Check step.
     Restore::Preview preview() const { return m_preview; }
 
+    // Whether the current step runs Omarchy commands that call sudo, and the
+    // password for them isn't held yet. run() waits for it.
+    bool needsPassword() const;
+    // Checks the password with sudo and holds it in memory for the steps'
+    // commands; then reports whether sudo took it.
+    void givePassword(const QByteArray &password, const std::function<void(bool ok)> &then);
+    // The output of the commands the current step runs, the last part of it.
+    QString log() const;
+
     // Runs the current step; stepFinished follows.
     void run();
     // On to the next step, once the current one finished well.
@@ -75,11 +86,13 @@ public:
 signals:
     void stepFinished(RestoreSteps::Step step);
     void progress(qint64 done, qint64 total);
+    void logChanged();
 
 private:
     using Work = std::function<Outcome()>;
     void runWorker(const Work &work, const std::function<void(const Outcome &)> &then);
-    void runInTerminal(const QString &script, const std::function<void(int code)> &then);
+    void runInBackground(const QString &script, const std::function<void(int code)> &then);
+    QString logFile() const;
     void finishStep(const Outcome &outcome);
     void save() const;
     void watchState();
@@ -105,4 +118,5 @@ private:
     Restore::Preview m_preview;
     QFileSystemWatcher *m_watcher = nullptr;
     QList<QThread *> m_threads;
+    Askpass::Server m_askpass;
 };

@@ -10,7 +10,9 @@
 #include <QFileSystemWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QCoreApplication>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QThread>
@@ -75,10 +77,13 @@ const QStringList journals{"secrets", "personal", "settings", "plugins-themes", 
 
 RestoreSteps::RestoreSteps(const Config &config, QObject *parent) : QObject(parent), m_config(config)
 {
-    // The terminal runs detached, so its script says it's done by leaving a
-    // status file, and the state folder's change says so here: no polling.
-    // The folder is made only once a restore starts.
+    // A step's commands run detached, so they outlive the app; the script says
+    // it's done by leaving a status file, and the state folder's change says so
+    // here: no polling. The folder is made only once a restore starts.
     m_watcher = new QFileSystemWatcher(this);
+    connect(m_watcher, &QFileSystemWatcher::fileChanged, this, &RestoreSteps::logChanged);
+    if (m_config.helper.isEmpty())
+        m_config.helper = QCoreApplication::applicationFilePath();
 }
 
 RestoreSteps::~RestoreSteps()
@@ -92,6 +97,66 @@ void RestoreSteps::watchState()
 {
     if (!m_watcher->directories().contains(m_config.state))
         m_watcher->addPath(m_config.state);
+    if (QFileInfo::exists(logFile()) && !m_watcher->files().contains(logFile()))
+        m_watcher->addPath(logFile());
+}
+
+QString RestoreSteps::logFile() const
+{
+    return m_config.state + QStringLiteral("/step.log");
+}
+
+QString RestoreSteps::log() const
+{
+    QFile file(logFile());
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    file.seek(qMax<qint64>(0, file.size() - 64 * 1024));
+    QString text = QString::fromUtf8(file.readAll());
+    // Colours and cursor moves are dropped; a line redrawn with \r keeps its last drawing.
+    static const QRegularExpression escapes(QStringLiteral("\x1b\\[[0-9;?]*[A-Za-z]|\x1b\\][^\x07\x1b]*(\x07|\x1b\\\\)|\x1b[()][A-Z0-9]"));
+    text.remove(escapes);
+    QStringList lines = text.split('\n');
+    for (QString &line : lines)
+        line = line.mid(line.lastIndexOf('\r', line.endsWith('\r') ? line.size() - 2 : -1) + 1).remove('\r');
+    return lines.join('\n').trimmed();
+}
+
+bool RestoreSteps::needsPassword() const
+{
+    const Outcome current = m_outcomes.value(m_step);
+    if (m_askpass.holding() || m_running || (current.finished && current.ok))
+        return false;
+    // The snapshot calls sudo snapper; packages call sudo pacman, and Flatpak is installed with sudo.
+    if (m_step == Snapshot)
+        return true;
+    return m_step == Apps
+        && (m_items.contains(QStringLiteral("reinstall.repo")) || m_items.contains(QStringLiteral("reinstall.aur"))
+            || m_items.contains(QStringLiteral("reinstall.flatpak")));
+}
+
+void RestoreSteps::givePassword(const QByteArray &password, const std::function<void(bool ok)> &then)
+{
+    // -k so a remembered sudo can't stand in for the password; it comes on stdin, never argv.
+    auto *check = new QProcess(this);
+    check->setStandardOutputFile(QProcess::nullDevice());
+    check->setStandardErrorFile(QProcess::nullDevice());
+    connect(check, &QProcess::finished, this, [this, check, password, then](int code, QProcess::ExitStatus status) {
+        check->deleteLater();
+        QByteArray held = password;
+        const bool ok = status == QProcess::NormalExit && code == 0 && m_askpass.hold(held);
+        held.fill('\0');
+        then(ok);
+    });
+    connect(check, &QProcess::errorOccurred, this, [check, then](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            check->deleteLater();
+            then(false);
+        }
+    });
+    check->start(QStringLiteral("sudo"), {"-k", "-S", "-p", "", "-v"});
+    check->write(password + '\n');
+    check->closeWriteChannel();
 }
 
 QString RestoreSteps::journal(const QString &name) const
@@ -180,21 +245,31 @@ void RestoreSteps::runWorker(const Work &work, const std::function<void(const Ou
     thread->start();
 }
 
-void RestoreSteps::runInTerminal(const QString &script, const std::function<void(int)> &then)
+void RestoreSteps::runInBackground(const QString &script, const std::function<void(int)> &then)
 {
-    // Sudo asks in Omarchy's own terminal, never in this window (§11a). The
-    // script leaves its exit code behind even when the terminal is closed on it.
-    // It shows Omarchy's Done prompt itself and only then reports, so the step
-    // ends when the terminal does, not while it still waits for a key; exiting
-    // 130 tells Omarchy's wrapper the prompt has been shown.
+    // Detached, so an install isn't cut off when the app closes. Its output goes
+    // to the step's log, and it leaves its exit code behind when it ends. Sudo
+    // has no terminal here, so it asks the app's helper for the held password.
     const QString path = m_config.state + QStringLiteral("/step.sh"), status = m_config.state + QStringLiteral("/step.status");
     QFile::remove(status);
+    QFile log(logFile());
+    if (log.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        log.close();
+    watchState();
+    emit logChanged();
+    QByteArray env = "export GIT_TERMINAL_PROMPT=0\n";
+    if (m_askpass.holding()) {
+        const QString helper = m_config.state + QLatin1Char('/') + QLatin1String(Askpass::helperName);
+        QFile::remove(helper);
+        QFile::link(m_config.helper, helper);
+        env += "export SUDO_ASKPASS=" + quoted(helper).toUtf8() + ' ' + Askpass::socketVariable + '='
+               + quoted(m_askpass.socket()).toUtf8() + '\n';
+    }
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
-    const QByteArray body = "#!/bin/bash\nstatus=" + quoted(status).toUtf8()
-        + "\nfinish() { echo \"$1\" > \"$status.tmp\" && mv \"$status.tmp\" \"$status\"; }"
-          "\ntrap 'finish \"${code:-$?}\"' EXIT\nstep() {\n" + script.toUtf8()
-        + "\n}\nstep\ncode=$?\nomarchy-show-done \"$code\"\nexit 130\n";
+    const QByteArray body = "#!/bin/bash\nstatus=" + quoted(status).toUtf8() + "\nexec >>" + quoted(logFile()).toUtf8()
+        + " 2>&1 </dev/null\n" + env
+        + "trap 'code=$?; echo $code > \"$status.tmp\" && mv \"$status.tmp\" \"$status\"' EXIT\n" + script.toUtf8();
     if (!file.open(QIODevice::WriteOnly) || file.write(body) != body.size() || !file.commit()) {
         then(-1);
         return;
@@ -207,10 +282,10 @@ void RestoreSteps::runInTerminal(const QString &script, const std::function<void
         const int code = done.readAll().trimmed().toInt();
         done.remove();
         disconnect(*connection);
+        emit logChanged();
         then(code);
     });
-    if (!QProcess::startDetached(QStringLiteral("omarchy-launch-floating-terminal-with-presentation"),
-                                 {QStringLiteral("bash"), quoted(path)})) {
+    if (!QProcess::startDetached(QStringLiteral("bash"), {path})) {
         disconnect(*connection);
         then(-1);
     }
@@ -229,7 +304,7 @@ void RestoreSteps::finishStep(const Outcome &outcome)
 
 void RestoreSteps::run()
 {
-    if (m_running || m_step == Finish)
+    if (m_running || m_step == Finish || needsPassword())
         return;
     m_running = true;
     const auto done = [this](const Outcome &outcome) { finishStep(outcome); };
@@ -238,7 +313,7 @@ void RestoreSteps::run()
         runWorker([this] { return check(); }, done);
         break;
     case Snapshot:
-        runInTerminal(QStringLiteral("omarchy-snapshot create\n"), [this](int code) {
+        runInBackground(QStringLiteral("omarchy-snapshot create\n"), [this](int code) {
             Outcome o;
             o.ok = code == 0;
             if (code == 127)
@@ -246,7 +321,7 @@ void RestoreSteps::run()
             else if (code > 0 && Restore::inSandbox(m_config.cmdline))
                 o.error = tr("Omarchy Sandbox has no snapshots, so app installs can't be rolled back.");
             else if (code < 0)
-                o.error = tr("Omarchy's terminal couldn't be opened.");
+                o.error = tr("The snapshot command couldn't be started.");
             else if (code != 0)
                 o.error = tr("The snapshot couldn't be made, so app installs can't be rolled back.");
             finishStep(o);
@@ -277,7 +352,7 @@ void RestoreSteps::run()
                 if (script.isEmpty())
                     result();
                 else
-                    runInTerminal(script, [result](int) { result(); });
+                    runInBackground(script, [result](int) { result(); });
             });
         break;
     case Settings:
@@ -338,6 +413,9 @@ void RestoreSteps::next()
     if (m_running || m_step == Finish || !current.finished || !current.ok)
         return;
     m_step = Step(m_step + 1);
+    // The password is for the installs; nothing after them calls sudo.
+    if (m_step > PluginsThemes)
+        m_askpass.forget();
     if (m_step == Finish)
         m_outcomes.insert(Finish, Outcome{true, true, {}, {}, {}, {}, 0});
     save();
@@ -495,7 +573,8 @@ QString RestoreSteps::appsScript(Outcome *o)
             if (!flatpaks.contains(id))
                 wanted << quoted(id);
         if (!wanted.isEmpty())
-            script << QStringLiteral("flatpak install -y --noninteractive flathub ") + wanted.join(' ') + QStringLiteral(" || true");
+            // As root, like the packages, so the password given in the app covers it too.
+            script << QStringLiteral("sudo flatpak install -y --noninteractive flathub ") + wanted.join(' ') + QStringLiteral(" || true");
     }
     if (m_items.contains(QStringLiteral("reinstall.webapps"))) {
         // The icons first, so each launcher finds its own rather than fetching one.
@@ -548,8 +627,9 @@ RestoreSteps::Outcome RestoreSteps::appsResult()
 
 QString RestoreSteps::pluginsThemesScript(Outcome *o)
 {
-    // Plugins run unsandboxed in the shell, so each one is added the way
-    // Omarchy adds it: the user reads its warning and says yes in the terminal.
+    // Plugins run unsandboxed in the shell, so only the ones the user ticked,
+    // under Omarchy's warning in the window, are added. --yes stands for that
+    // tick; it adds a plugin without switching it on, which the settings do.
     // Installing a theme also switches to it, so the one in use is put back after.
     QStringList script{QStringLiteral("before=$(cat \"$HOME/.local/state/omarchy/current/theme.name\" 2>/dev/null)")};
     bool any = false;
@@ -564,8 +644,11 @@ QString RestoreSteps::pluginsThemesScript(Outcome *o)
             if (how == QLatin1String("git") && !source.value("url").toString().isEmpty()) {
                 if (QFileInfo::exists(folder))
                     continue;
+                if (kind == QLatin1String("plugins") && !m_items.contains(QStringLiteral("plugin:") + name))
+                    continue;
                 script << (kind == QLatin1String("plugins") ? QStringLiteral("omarchy-plugin-add ") : QStringLiteral("omarchy-theme-install "))
-                              + quoted(source.value("url").toString()) + QStringLiteral(" || true");
+                              + quoted(source.value("url").toString())
+                              + (kind == QLatin1String("plugins") ? QStringLiteral(" --yes || true") : QStringLiteral(" || true"));
                 any = true;
             } else if (how == QLatin1String("link")) {
                 o->failed << tr("%1 was a link to %2 on the old computer, so it can't be brought.").arg(name, source.value("target").toString());
@@ -591,9 +674,8 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
             if (source.value("kind").toString() != QLatin1String("git")
                 || QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/") + kind + '/' + name))
                 continue;
-            // A plugin asks first, and saying no exits as a failure does, so it isn't counted as one.
-            if (kind == QLatin1String("plugins"))
-                o.notes << tr("%1 wasn't added: you said no, or it couldn't be fetched from %2.").arg(name, source.value("url").toString());
+            if (kind == QLatin1String("plugins") && !m_items.contains(QStringLiteral("plugin:") + name))
+                o.notes << tr("%1 wasn't added: you left it unticked.").arg(name);
             else
                 o.failed << tr("%1 couldn't be added from %2.").arg(name, source.value("url").toString());
         }

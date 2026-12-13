@@ -83,6 +83,7 @@ RestoreFlow::RestoreFlow(FilePicker *picker, const QString &home, const QString 
     if (m_picker)
         connect(m_picker, &FilePicker::openSelected, this, [this](const QUrl &url) { openPath(url.toLocalFile()); });
     connect(&m_steps, &RestoreSteps::stepFinished, this, &RestoreFlow::changed);
+    connect(&m_steps, &RestoreSteps::logChanged, this, &RestoreFlow::logChanged);
     connect(&m_steps, &RestoreSteps::progress, this, [this](qint64 done, qint64 total) {
         m_done = done;
         m_total = total;
@@ -221,6 +222,25 @@ void RestoreFlow::run()
     emit changed();
 }
 
+void RestoreFlow::giveSudoPassword(const QString &password)
+{
+    if (m_sudoChecking || password.isEmpty())
+        return;
+    m_sudoChecking = true;
+    m_sudoError.clear();
+    emit changed();
+    QByteArray bytes = password.toUtf8();
+    m_steps.givePassword(bytes, [this](bool ok) {
+        m_sudoChecking = false;
+        if (ok)
+            m_steps.run();
+        else
+            m_sudoError = tr("That password didn't work. It's the one you use for sudo.");
+        emit changed();
+    });
+    bytes.fill('\0');
+}
+
 void RestoreFlow::next()
 {
     m_steps.next();
@@ -238,7 +258,7 @@ void RestoreFlow::skipSnapshot()
 void RestoreFlow::runIfNothingToChoose()
 {
     // A step with nothing to tick has nothing to wait for, except the snapshot,
-    // which opens a terminal and so starts when the user says.
+    // which asks for the password and so starts when the user says.
     const int step = m_steps.step();
     if (step != RestoreSteps::Snapshot && step != RestoreSteps::Finish && !m_steps.outcome(m_steps.step()).finished
         && checklist().isEmpty())
@@ -346,6 +366,23 @@ QVariantList RestoreFlow::checklist() const
     QVariantList rows;
     for (const List &list : lists) {
         const int count = listCount(package, list.file);
+        // Plugins run code in the shell, so each one is a row of its own, unticked until the user ticks it.
+        if (list.step == step && QLatin1String(list.id) == QLatin1String("reinstall.plugins")) {
+            for (const auto &[name, data] : package.report) {
+                if (name != QLatin1String(list.file))
+                    continue;
+                for (const QJsonValue &value : QJsonDocument::fromJson(data).array()) {
+                    const QJsonObject plugin = value.toObject();
+                    if (plugin.value("kind").toString() != QLatin1String("git"))
+                        continue;
+                    const QString id = QStringLiteral("plugin:") + plugin.value("name").toString();
+                    rows << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()},
+                                        {"detail", plugin.value("url").toString()}, {"hardware", false},
+                                        {"ticked", ticked.contains(id)}};
+                }
+            }
+            continue;
+        }
         if (list.step == step && count > 0)
             rows << QVariantMap{{"id", QLatin1String(list.id)}, {"label", QCoreApplication::translate("Omamove", list.label)},
                                 {"detail", tr("(%Ln listed)", nullptr, count)}, {"hardware", false},

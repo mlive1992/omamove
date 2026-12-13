@@ -14,8 +14,10 @@ Item {
     readonly property bool finished: outcome.finished === true
     readonly property bool ok: outcome.ok === true
     readonly property var facts: restore.packageFacts
-    readonly property bool inTerminal: step === 1 || step === 2 || step === 3
+    // The steps that run Omarchy's commands in the background, with their output under "Show details".
+    readonly property bool runsCommands: step === 1 || step === 2 || step === 3
     property int currentRow: 0
+    property bool details: false
 
     readonly property var titles: [qsTr("Open and check"), qsTr("Safety snapshot"), qsTr("Apps"),
         qsTr("Plugins and themes"), qsTr("Settings"), qsTr("Personal files"), qsTr("Secrets"), qsTr("Finish")]
@@ -24,9 +26,9 @@ Item {
         qsTr("Restore your secrets"), qsTr("Your new install is ready")]
     readonly property var explanations: [
         qsTr("Every part is read back and checked before anything is written, along with the Omarchy version and whether this computer is a fresh install."),
-        qsTr("A snapshot lets you roll the app installs back from the boot menu. It runs in Omarchy's terminal, where you type your password."),
-        qsTr("Missing apps are installed with Omarchy's own commands, in Omarchy's terminal. Apps already here are left as they are."),
-        qsTr("Plugins and themes from git are added with Omarchy's own commands, in the terminal. Each plugin asks you first, since plugins run code in the shell. Ones made by hand are copied from the package."),
+        qsTr("A snapshot lets you roll the app installs back from the boot menu. It's taken with Omarchy's own command."),
+        qsTr("Missing apps are installed with Omarchy's own commands, in the background. Apps already here are left as they are."),
+        qsTr("Plugins run as unsandboxed code inside the Omarchy shell, so only the ones you tick are added: tick those you trust, and review their code before you switch them on. Themes from git are added with Omarchy's own command, and ones made by hand are copied from the package."),
         qsTr("Settings take effect as they're written. If Hyprland or the shell report new errors afterwards, you can take this step back."),
         qsTr("Your files are copied into your home folder and each one is checked. A file that's already here is kept and listed."),
         qsTr("Keys, tokens and passwords, from an encrypted package only."),
@@ -36,6 +38,11 @@ Item {
 
     // What Enter does: the button drawn first in the row below.
     function primary() {
+        if (restore.needsSudo && !restore.running) {
+            if (sudoPassword.text !== "")
+                restore.giveSudoPassword(sudoPassword.text)
+            return
+        }
         if (restore.needsPassword) {
             if (password.text !== "")
                 restore.unlock(password.text)
@@ -67,23 +74,28 @@ Item {
     // The buttons beside the main one, each on its own key.
     Shortcut {
         sequence: "G"
-        enabled: restore.active && page.step === 1 && page.finished && !page.ok
+        enabled: restore.active && !win.typing && page.step === 1 && page.finished && !page.ok
         onActivated: restore.skipSnapshot()
     }
     Shortcut {
         sequence: "T"
-        enabled: restore.active && page.step === 4 && page.finished && (page.outcome.failed || []).length > 0
+        enabled: restore.active && !win.typing && page.step === 4 && page.finished && (page.outcome.failed || []).length > 0
         onActivated: restore.revertSettings()
     }
     Shortcut {
         sequence: "U"
-        enabled: restore.active && page.step === 7 && restore.undone.putBack === undefined && !restore.undone.running
+        enabled: restore.active && !win.typing && page.step === 7 && restore.undone.putBack === undefined && !restore.undone.running
         onActivated: undoQuestion.open()
     }
     Shortcut {
         sequence: "F"
-        enabled: restore.active && rewrite.visible
+        enabled: restore.active && !win.typing && rewrite.visible
         onActivated: rewrite.open = !rewrite.open
+    }
+    Shortcut {
+        sequence: "D"
+        enabled: restore.active && !win.typing && detailsButton.visible
+        onActivated: page.details = !page.details
     }
     Shortcut {
         sequence: "Space"
@@ -103,7 +115,7 @@ Item {
         enabled: restore.active && rows.count > 0
         onActivated: page.currentRow = Math.max(0, page.currentRow - 1)
     }
-    onStepChanged: currentRow = 0
+    onStepChanged: { currentRow = 0; page.details = false }
 
     // A heading, then lines, each marked: ✓ fine, ✗ failed, ! worth a look, – skipped.
     component Lines: ColumnLayout {
@@ -337,7 +349,52 @@ Item {
                     }
                 }
 
-                // Running: in the terminal, or here with a bar.
+                // The password for Omarchy's commands, asked once, before the first step that needs it.
+                ColumnLayout {
+                    objectName: "sudoPanel"
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: win.textSize * 44
+                    Layout.topMargin: win.gap * 0.3
+                    visible: restore.needsSudo && !restore.running
+                    spacing: win.gap * 0.4
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Your password")
+                        font.weight: Font.DemiBold
+                    }
+                    PasswordInput {
+                        id: sudoPassword
+                        objectName: "sudoPassword"
+                        placeholderText: qsTr("The password you use for sudo")
+                        enabled: !restore.sudoChecking
+                        // Hidden once the password is held: what was typed goes, and so does the focus.
+                        onVisibleChanged: {
+                            const hadFocus = activeFocus
+                            text = ""
+                            if (visible)
+                                forceActiveFocus()
+                            else if (hadFocus)
+                                page.forceActiveFocus()
+                        }
+                    }
+                    Label {
+                        objectName: "sudoError"
+                        Layout.fillWidth: true
+                        visible: restore.sudoError !== ""
+                        text: restore.sudoError
+                        color: theme.colors.red
+                        wrapMode: Text.Wrap
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Omarchy's commands ask for it with sudo. Omamove asks once, keeps it in memory only, hands it to them when they ask, and forgets it once the apps are installed.")
+                        color: win.dim
+                        wrapMode: Text.Wrap
+                    }
+                }
+
+                // Running: Omarchy's commands in the background, or here with a bar.
                 RowLayout {
                     Layout.fillWidth: true
                     visible: restore.running
@@ -350,14 +407,14 @@ Item {
                     Label {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        text: page.inTerminal ? qsTr("Running in Omarchy's terminal. Type your password there when it asks, and answer any questions it shows.")
+                        text: page.runsCommands ? qsTr("Running Omarchy's commands. This can take a while for many apps.")
                             : restore.total > 0 ? qsTr("%1 of %2").arg(win.formatSize(restore.done)).arg(win.formatSize(restore.total))
                             : qsTr("Working…")
                     }
                 }
                 Rectangle {
                     Layout.fillWidth: true
-                    visible: restore.running && !page.inTerminal && restore.total > 0
+                    visible: restore.running && !page.runsCommands && restore.total > 0
                     implicitHeight: Math.round(win.textSize * 0.5)
                     radius: Math.min(2, theme.radius)
                     color: win.rule
@@ -366,6 +423,40 @@ Item {
                         height: parent.height
                         radius: parent.radius
                         color: theme.accent
+                    }
+                }
+
+                // What Omarchy's commands print, hidden until asked for.
+                Button {
+                    id: detailsButton
+                    objectName: "detailsButton"
+                    visible: page.runsCommands && restore.log !== ""
+                    flat: true
+                    text: page.details ? qsTr("Hide details (D)") : qsTr("Show details (D)")
+                    Material.roundedScale: theme.radius
+                    onClicked: page.details = !page.details
+                }
+                ScrollView {
+                    id: logView
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: win.textSize * 22
+                    visible: detailsButton.visible && page.details
+                    clip: true
+                    background: Rectangle {
+                        color: "transparent"
+                        border.color: win.rule
+                        radius: Math.min(4, theme.radius)
+                    }
+                    TextArea {
+                        objectName: "log"
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        text: restore.log
+                        color: win.dim
+                        background: null
+                        // Follows the newest output, like a terminal.
+                        onTextChanged: cursorPosition = length
                     }
                 }
 
@@ -540,7 +631,9 @@ Item {
                         objectName: "primaryButton"
                         highlighted: true
                         visible: !restore.undone.running
+                        enabled: !(restore.needsSudo && (sudoPassword.text === "" || restore.sudoChecking))
                         text: page.step === 7 ? (restore.undone.putBack !== undefined ? qsTr("Done") : qsTr("Log out to finish"))
+                            : restore.sudoChecking ? qsTr("Checking…")
                             : !page.finished ? page.runLabels[page.step]
                             : page.ok ? qsTr("Next: %1").arg(page.titles[page.step + 1])
                             : page.step === 0 ? qsTr("Close this package")
@@ -551,7 +644,7 @@ Item {
                         contentItem: Label {
                             text: primaryButton.text
                             font: primaryButton.font
-                            color: theme.accentForeground
+                            color: primaryButton.enabled ? theme.accentForeground : win.dim
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }

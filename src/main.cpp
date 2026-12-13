@@ -1,5 +1,7 @@
 // omamove — move your setup to a new Omarchy install.
 
+#include <QCoreApplication>
+#include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
 #include <QIcon>
@@ -12,6 +14,7 @@
 #include <QTimer>
 #include <QUrl>
 
+#include "askpass.h"
 #include "backend.h"
 #include "restoreflow.h"
 #include "diagnosticlog.h"
@@ -20,6 +23,12 @@
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    // Run by sudo, under the helper's name, for the password the window holds.
+    if (argc > 0 && QFileInfo(QString::fromLocal8Bit(argv[0])).fileName() == QLatin1String(Askpass::helperName)) {
+        QCoreApplication helper(argc, argv);
+        return Askpass::answer();
+    }
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("omamove");
     app.setApplicationVersion("0.1.0");

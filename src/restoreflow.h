@@ -29,6 +29,12 @@ class RestoreFlow : public QObject {
     Q_PROPERTY(bool needsPassword READ needsPassword NOTIFY changed)
     Q_PROPERTY(bool unlocking READ unlocking NOTIFY changed)
     Q_PROPERTY(QString passwordError READ passwordError NOTIFY changed)
+    // The user's password, for the steps that run Omarchy commands calling sudo.
+    Q_PROPERTY(bool needsSudo READ needsSudo NOTIFY changed)
+    Q_PROPERTY(bool sudoChecking READ sudoChecking NOTIFY changed)
+    Q_PROPERTY(QString sudoError READ sudoError NOTIFY changed)
+    // What the current step's commands print, for "Show details".
+    Q_PROPERTY(QString log READ log NOTIFY logChanged)
     Q_PROPERTY(qint64 done READ done NOTIFY progressChanged)
     Q_PROPERTY(qint64 total READ total NOTIFY progressChanged)
 
@@ -52,6 +58,10 @@ public:
     QVariantList checklist() const;
     QVariantMap preview() const;
     QVariantMap undone() const { return m_undone; }
+    bool needsSudo() const { return m_steps.needsPassword(); }
+    bool sudoChecking() const { return m_sudoChecking; }
+    QString sudoError() const { return m_sudoError; }
+    QString log() const { return m_steps.log(); }
     qint64 done() const { return m_done; }
     qint64 total() const { return m_total; }
 
@@ -60,6 +70,8 @@ public:
     Q_INVOKABLE void resume();
     Q_INVOKABLE void unlock(const QString &password);
     Q_INVOKABLE void run();
+    // Checks the password with sudo, then runs the step that needed it.
+    Q_INVOKABLE void giveSudoPassword(const QString &password);
     Q_INVOKABLE void next();
     Q_INVOKABLE void skipSnapshot();
     Q_INVOKABLE void revertSettings();
@@ -71,6 +83,7 @@ public:
 signals:
     void changed();
     void progressChanged();
+    void logChanged();
 
 private:
     void begin(const QString &path, const QByteArray &identity);
@@ -85,5 +98,7 @@ private:
     QString m_lockedIndex;  // waiting for its password
     bool m_resuming = false, m_unlocking = false;
     QString m_passwordError;
+    bool m_sudoChecking = false;
+    QString m_sudoError;
     qint64 m_done = 0, m_total = 0;
 };

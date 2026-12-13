@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "askpass.h"
 #include "backend.h"
 #include "diagnosticlog.h"
 #include "packagewriter.h"
@@ -191,7 +192,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
     const QMap<QString, QString> scripts{
         {"omarchy-launch-floating-terminal-with-presentation", "bash -c \"$*\""},
         {"omarchy-version", "cat \"$F/version\""},
-        {"omarchy-snapshot", "fails && exit \"$(cat \"$F/snapshot-code\" 2>/dev/null || echo 1)\"; exit 0"},
+        {"omarchy-snapshot", "fails && { echo 'No Snapper configs found'; exit \"$(cat \"$F/snapshot-code\" 2>/dev/null || echo 1)\"; }; echo 'Snapshot 1 created'"},
         {"pacman", "case $1 in -Qq) cat \"$F/installed\";; -Slq) cat \"$F/available\";; -Qqe) cat \"$F/explicit\" 2>/dev/null;; esac"},
         {"omarchy-pkg-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
         {"omarchy-pkg-aur-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
@@ -204,6 +205,9 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"omarchy-shell", "true"},
         {"omarchy-show-done", "true"},
         {"systemctl", "fails && exit 1; true"},
+        // Checks the password on stdin (-S -v), or runs a command, noting that the app's helper was there to ask.
+        {"sudo", "if [ \"$*\" = '-k -S -p  -v' ]; then read -r p; [ \"$p\" = \"$(cat \"$F/password\" 2>/dev/null || echo secret)\" ]; exit; fi; "
+                 "[ -n \"$SUDO_ASKPASS\" ] && [ -n \"$OMAMOVE_ASKPASS_SOCKET\" ] && echo \"sudo askpass $*\" >> \"$F/log\"; exec \"$@\""},
     };
     for (auto it = scripts.begin(); it != scripts.end(); ++it) {
         const QString path = bin + '/' + it.key();
@@ -288,18 +292,24 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
         {"aur.txt", "yay-thing\n"},
         {"flatpak.txt", "org.example.App\n"},
         {"webapps.json", R"([{"name":"HEY","url":"https://hey.com","icon":"HEY","iconFile":".local/share/icons/hicolor/256x256/apps/HEY.png"}])"},
-        {"plugins.json", R"([{"name":"weather","kind":"git","url":"https://example.com/weather.git"}])"},
+        {"plugins.json", R"([{"name":"weather","kind":"git","url":"https://example.com/weather.git"},{"name":"clock","kind":"git","url":"https://example.com/clock.git"}])"},
         {"themes.json", R"([{"name":"tokyo","kind":"git","url":"https://example.com/tokyo.git"},{"name":"linked","kind":"link","target":"/srv/themes/linked"}])"},
     };
     if (PackageWriter::pack(packed, options).status != PackageWriter::Result::Done)
         return {};
     *items = {"personal:Docs", "apps.app", "omarchy.state", "handmade.themes.mine", "reinstall.webapps", "reinstall.repo", "reinstall.aur",
-              "reinstall.flatpak", "reinstall.plugins", "reinstall.themes"};
+              "reinstall.flatpak", "reinstall.plugins", "plugin:weather", "reinstall.themes"};
     return dir + "/package/test-2026-12-12.omamove";
 }
 
-// Runs the current step to its end.
+// Runs the current step to its end, giving the fake sudo's password first when the step needs it.
 bool runStep(RestoreSteps &steps) {
+    if (steps.needsPassword()) {
+        bool given = false, ok = false;
+        steps.givePassword("secret", [&](bool took) { given = true; ok = took; });
+        if (!QTest::qWaitFor([&] { return given; }, 10000) || !ok)
+            return false;
+    }
     QSignalSpy finished(&steps, &RestoreSteps::stepFinished);
     steps.run();
     return finished.wait(30000);
@@ -470,6 +480,26 @@ class OmamoveTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void askpassHandsThePasswordToItsHelper() {
+        Askpass::Server server;
+        QVERIFY(server.hold("s3cret"));
+        // In the user's own runtime folder, opened to the user only.
+        QVERIFY(server.socket().startsWith(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/omamove-askpass-"));
+        QVERIFY(!(QFile::permissions(server.socket()) & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther)));
+        // The helper blocks on the socket, so it asks from a thread while this one serves.
+        QByteArray got;
+        QThread *helper = QThread::create([&] { got = Askpass::fetch(server.socket()); });
+        helper->start();
+        QTRY_VERIFY(helper->isFinished());
+        delete helper;
+        QCOMPARE(got, QByteArray("s3cret\n"));
+        // Forgotten, there is nothing left to ask.
+        const QString socket = server.socket();
+        server.forget();
+        QVERIFY(!server.holding());
+        QVERIFY(Askpass::fetch(socket).isEmpty());
+    }
+
     void initTestCase() { QQuickStyle::setStyle("Material"); }
 
     void packModelGroupsTicksAndLocks() {
@@ -1198,19 +1228,27 @@ private slots:
         QVERIFY(steps.outcome(RestoreSteps::Check).notes.value(0).startsWith("Your home folder was "));
         steps.next();
 
-        // 2: no snapper here, so it stops, until the user goes on without one.
+        // 2: the snapshot waits for the password; sudo turns a wrong one down.
+        QVERIFY(steps.needsPassword());
+        bool given = false, took = true;
+        steps.givePassword("wrong", [&](bool ok) { given = true; took = ok; });
+        QTRY_VERIFY(given);
+        QVERIFY(!took);
+        QVERIFY(steps.needsPassword());
+        // No snapper here, so it stops, until the user goes on without one.
         write(fake + "/fail", "omarchy-snapshot\n");
         write(fake + "/snapshot-code", "127");
         QVERIFY(runStep(steps));
         QVERIFY(!steps.outcome(RestoreSteps::Snapshot).ok);
-        // The step ends after Omarchy's Done prompt, which the script shows itself.
-        QVERIFY(readFile(fake + "/log").contains("omarchy-show-done 127\n"));
+        // What the command printed is the step's log, for Show details.
+        QCOMPARE(steps.log(), QString("No Snapper configs found"));
         steps.next();
         QCOMPARE(steps.step(), RestoreSteps::Snapshot);
         steps.skipSnapshot();
         QCOMPARE(steps.step(), RestoreSteps::Apps);
 
-        // 3: what's missing installs in the terminal; what the repositories lack is listed.
+        // 3: what's missing installs in the background, the password held from step 2; what the repositories lack is listed.
+        QVERIFY(!steps.needsPassword());
         QVERIFY(runStep(steps));
         const RestoreSteps::Outcome apps = steps.outcome(RestoreSteps::Apps);
         QCOMPARE(apps.failed, QStringList({"ghost isn't in the package repositories."}));
@@ -1218,17 +1256,18 @@ private slots:
         QVERIFY2(log.contains("omarchy-pkg-add steam\n"), log.constData());
         QVERIFY(log.contains("omarchy-pkg-aur-add yay-thing\n"));
         QVERIFY(log.contains("flatpak install -y --noninteractive flathub org.example.App\n"));
+        // Flatpak goes through sudo too, which finds the app's helper to ask for the password.
+        QVERIFY(log.contains("sudo askpass flatpak install -y --noninteractive flathub org.example.App\n"));
         QVERIFY(log.contains("omarchy-webapp-install HEY https://hey.com HEY\n"));
         QVERIFY(QFileInfo::exists(home + "/.local/share/icons/hicolor/256x256/apps/HEY.png"));
         steps.next();
 
-        // 4: plugins are added the way Omarchy adds them, asking first: never with --yes.
-        // Saying no to one is noted, not counted as a failure.
-        write(fake + "/fail", "omarchy-plugin-add\n");
+        // 4: only the plugin the user ticked is added; the one left unticked is noted.
         QVERIFY(runStep(steps));
         const RestoreSteps::Outcome plugins = steps.outcome(RestoreSteps::PluginsThemes);
-        QVERIFY(plugins.notes.contains("weather wasn't added: you said no, or it couldn't be fetched from https://example.com/weather.git."));
-        QVERIFY(readFile(fake + "/log").contains("omarchy-plugin-add https://example.com/weather.git\n"));
+        QVERIFY(plugins.notes.contains("clock wasn't added: you left it unticked."));
+        QVERIFY(readFile(fake + "/log").contains("omarchy-plugin-add https://example.com/weather.git --yes\n"));
+        QVERIFY(!readFile(fake + "/log").contains("clock.git"));
         QVERIFY(readFile(fake + "/log").contains("omarchy-theme-install https://example.com/tokyo.git\n"));
         QCOMPARE(plugins.failed, QStringList({"linked was a link to /srv/themes/linked on the old computer, so it can't be brought."}));
         QCOMPARE(readFile(home + "/.config/omarchy/themes/mine/colors.toml"), QByteArray("accent = \"#ffffff\"\n"));
@@ -1710,11 +1749,22 @@ private slots:
         QTRY_VERIFY(item(window->contentItem(), "rewritePreview")->isVisible());
         QCOMPARE(restore.preview().value("rewritten").toStringList(), QStringList({".config/app/paths.conf"}));
 
-        // Enter goes on, then takes the snapshot in the (fake) terminal.
+        // Enter goes on to the snapshot, which asks for the password first.
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(restore.step(), int(RestoreSteps::Snapshot));
+        QTRY_VERIFY(item(window->contentItem(), "sudoPassword")->hasActiveFocus());
+        for (const char c : QByteArray("nope"))
+            QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(item(window->contentItem(), "sudoError")->isVisible());
+        QVERIFY(!restore.running());
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const char c : QByteArray("secret"))
+            QTest::keyClick(window, c);
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        // What the snapshot command printed is there under Show details.
+        QTRY_VERIFY(item(window->contentItem(), "detailsButton")->isVisible());
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(restore.step(), int(RestoreSteps::Apps));
 
@@ -1722,6 +1772,7 @@ private slots:
         QCOMPARE(restore.checklist().value(0).toMap().value("id").toString(), QString("reinstall.repo"));
         QTest::keyClick(window, Qt::Key_Space);
         QVERIFY(!restore.checklist().value(0).toMap().value("ticked").toBool());
+        QCOMPARE(item(window->contentItem(), "sudoPassword")->property("text").toString(), QString());
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
         QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-add"));
@@ -1843,7 +1894,10 @@ private slots:
         const auto againFinished = [&] { return again.outcomes().value(again.step()).toMap().value("finished").toBool(); };
         while (again.step() != RestoreSteps::Secrets) {
             if (!againFinished()) {
-                again.run();
+                if (again.needsSudo())
+                    again.giveSudoPassword("secret");
+                else
+                    again.run();
                 QTRY_VERIFY_WITH_TIMEOUT(againFinished(), 30000);
             }
             again.next();
