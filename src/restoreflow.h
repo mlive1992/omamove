@@ -16,6 +16,8 @@ class RestoreFlow : public QObject {
     Q_PROPERTY(bool active READ active NOTIFY changed)
     Q_PROPERTY(bool canResume READ canResume NOTIFY changed)
     Q_PROPERTY(QString resumeName READ resumeName NOTIFY changed)
+    // The restore kept on this computer, for the start screen: {name, date, finished}; empty when there is none.
+    Q_PROPERTY(QVariantMap lastRestore READ lastRestore NOTIFY changed)
     Q_PROPERTY(QString openError READ openError NOTIFY changed)
     Q_PROPERTY(int step READ step NOTIFY changed)
     Q_PROPERTY(bool running READ running NOTIFY changed)
@@ -46,6 +48,9 @@ public:
     bool active() const { return m_active; }
     bool canResume() const;
     QString resumeName() const;
+    QVariantMap lastRestore() const;
+    // Writes every step's outcome to a text file in the restore's state folder; returns its path.
+    QString writeReport() const;
     QString openError() const { return m_openError; }
     int step() const { return m_steps.step(); }
     bool running() const { return m_steps.running(); }
@@ -79,6 +84,8 @@ public:
     Q_INVOKABLE void undo();
     Q_INVOKABLE void close();                      // leaves a restore that hasn't written anything
     Q_INVOKABLE void logOut();
+    Q_INVOKABLE void skipRest();
+    Q_INVOKABLE void openReport();
 
 signals:
     void changed();

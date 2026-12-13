@@ -28,7 +28,12 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: win.gap
+        spacing: 0
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.margins: win.gap * 1.2
         spacing: win.gap * 0.75
 
         RowLayout {
@@ -36,14 +41,10 @@ Item {
             spacing: win.gap
 
             Label {
-                text: qsTr("Choose what to bring")
-                font.pixelSize: Math.round(win.headingSize * 1.3)
-                font.weight: Font.DemiBold
-            }
-            Label {
                 Layout.fillWidth: true
-                text: qsTr("%Ln items found", "", packModel.itemCount)
-                color: win.dim
+                text: qsTr("Choose what to bring")
+                font.pixelSize: win.titleSize
+                font.weight: Font.DemiBold
                 elide: Text.ElideRight
             }
 
@@ -92,11 +93,19 @@ Item {
             Layout.fillHeight: true
             spacing: win.gap
 
+            // The list, in its frame.
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                color: "transparent"
+                border.color: win.rule
+                radius: theme.radius
+
             ListView {
                 id: list
                 objectName: "itemList"
-                Layout.fillWidth: true
-                Layout.fillHeight: true
+                anchors.fill: parent
+                anchors.margins: 1
                 clip: true
                 model: packModel
                 focus: backend.page === "choose"
@@ -234,6 +243,7 @@ Item {
                         }
                     }
                 }
+            }
             }
 
             ScrollView {
@@ -414,18 +424,10 @@ Item {
             }
         }
 
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: 1
-            color: win.rule
-        }
+    }
 
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: win.gap
-
+        BottomBar {
             Button {
-                flat: true
                 text: qsTr("Back")
                 Material.roundedScale: theme.radius
                 focusPolicy: Qt.NoFocus

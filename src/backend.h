@@ -38,6 +38,9 @@ class Backend : public QObject {
     Q_PROPERTY(qint64 total READ total NOTIFY progressChanged)
     Q_PROPERTY(QString working READ working NOTIFY progressChanged)
     Q_PROPERTY(int partsVerified READ partsVerified NOTIFY progressChanged)
+    // The packing stages (sketch screen 3): the groups being packed, and the one being written now.
+    Q_PROPERTY(QVariantList stages READ stages NOTIFY resultChanged)
+    Q_PROPERTY(QString workingGroup READ workingGroup NOTIFY progressChanged)
     Q_PROPERTY(QStringList skipped READ skipped NOTIFY resultChanged)
     Q_PROPERTY(QString error READ error NOTIFY resultChanged)
     Q_PROPERTY(QString packagePath READ packagePath NOTIFY resultChanged)
@@ -62,6 +65,8 @@ public:
     qint64 total() const { return m_total; }
     QString working() const { return m_working; }
     int partsVerified() const { return m_partsVerified; }
+    QVariantList stages() const { return m_stages; }
+    QString workingGroup() const { return m_workingGroup; }
     QStringList skipped() const { return m_skipped; }
     QString error() const { return m_error; }
     QString packagePath() const { return m_packagePath; }
@@ -103,6 +108,8 @@ private:
     bool m_passwordSaved = false;
     qint64 m_done = 0, m_total = 0;
     QString m_working;
+    QString m_workingGroup;
+    QVariantList m_stages;
     int m_partsVerified = 0;
     QStringList m_skipped;
     QString m_error, m_packagePath;

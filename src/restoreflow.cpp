@@ -1,4 +1,8 @@
 #include "restoreflow.h"
+#include <QJsonObject>
+#include <QLocale>
+#include <QSaveFile>
+#include <QDesktopServices>
 
 #include "age.h"
 #include "filepicker.h"
@@ -102,6 +106,67 @@ QString RestoreFlow::resumeName() const
     if (!file.open(QIODevice::ReadOnly))
         return {};
     return QFileInfo(QJsonDocument::fromJson(file.readAll()).object().value("index").toString()).completeBaseName();
+}
+
+QVariantMap RestoreFlow::lastRestore() const
+{
+    QFile file(m_state + QStringLiteral("/session.json"));
+    if (m_active || !file.open(QIODevice::ReadOnly))
+        return {};
+    const QJsonObject session = QJsonDocument::fromJson(file.readAll()).object();
+    return {{"name", QFileInfo(session.value("index").toString()).completeBaseName()},
+            {"date", QFileInfo(file).lastModified()},
+            {"finished", session.value("step").toInt() == RestoreSteps::Finish}};
+}
+
+void RestoreFlow::skipRest()
+{
+    m_steps.skipRest();
+}
+
+QString RestoreFlow::writeReport() const
+{
+    const QStringList titles{tr("Open and check"), tr("Safety snapshot"), tr("Apps"), tr("Plugins and themes"),
+                             tr("Settings"), tr("Personal files"), tr("Secrets")};
+    QStringList lines{tr("Omamove restore of %1").arg(packageName()),
+                      QLocale().toString(QDateTime::currentDateTime(), QLocale::LongFormat), QString()};
+    const auto list = [&](const QString &heading, const QStringList &items) {
+        if (items.isEmpty())
+            return;
+        lines << QStringLiteral("  ") + heading;
+        for (const QString &item : items)
+            lines << QStringLiteral("    ") + item;
+    };
+    for (int step = RestoreSteps::Check; step < RestoreSteps::Finish; ++step) {
+        const RestoreSteps::Outcome o = m_steps.outcome(RestoreSteps::Step(step));
+        lines << QStringLiteral("%1. %2: %3").arg(step + 1).arg(titles[step],
+                 !o.finished ? tr("not run") : o.ok ? tr("done") : tr("stopped"));
+        if (!o.error.isEmpty())
+            lines << QStringLiteral("  ") + o.error;
+        if (o.written > 0)
+            lines << QStringLiteral("  ") + tr("%Ln files written", nullptr, o.written);
+        list(tr("Worth knowing:"), o.notes);
+        list(tr("Couldn't be done:"), o.failed);
+        QStringList kept;
+        for (const Restore::Skip &skip : o.skipped)
+            kept << skip.path + QStringLiteral(": ") + skip.reason;
+        list(tr("Already here, so kept as they are:"), kept);
+        lines << QString();
+    }
+    const QString path = m_state + QStringLiteral("/report.txt");
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    const QByteArray data = lines.join('\n').toUtf8();
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())
+        return {};
+    return path;
+}
+
+void RestoreFlow::openReport()
+{
+    const QString path = writeReport();
+    if (!path.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
 void RestoreFlow::open()
@@ -339,6 +404,7 @@ QVariantMap RestoreFlow::packageFacts() const
     return {{"hostname", manifest.value("hostname").toString()},
             {"created", QDateTime::fromString(manifest.value("created").toString(), Qt::ISODate).toLocalTime()},
             {"omarchyVersion", manifest.value("omarchyVersion").toString()},
+            {"user", manifest.value("user").toString()},
             {"parts", int(parts.size())},
             {"size", size},
             {"encrypted", manifest.value("encrypted").toBool()}};

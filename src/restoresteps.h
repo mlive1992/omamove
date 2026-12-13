@@ -8,6 +8,8 @@
 #include "restore.h"
 
 #include <QHash>
+
+#include <atomic>
 #include <QJsonObject>
 #include <QObject>
 #include <QStringList>
@@ -74,6 +76,9 @@ public:
 
     // Runs the current step; stepFinished follows.
     void run();
+    // Stops the running step (not the check) and lets it end as done, with what
+    // was finished kept and a note that the rest was skipped.
+    void skipRest();
     // On to the next step, once the current one finished well.
     void next();
     // Past a snapshot that failed, after the user was warned app installs then can't be rolled back.
@@ -118,5 +123,7 @@ private:
     Restore::Preview m_preview;
     QFileSystemWatcher *m_watcher = nullptr;
     QList<QThread *> m_threads;
+    std::atomic_bool m_skip = false;
+    qint64 m_pid = 0;  // the running background script, a process group of its own
     Askpass::Server m_askpass;
 };

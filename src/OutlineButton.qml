@@ -1,0 +1,23 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+
+// A button drawn as an outline in one color: Stop and Undo, which take
+// something back, are red (the sketches).
+Button {
+    id: button
+    property color tone: theme.colors.red
+
+    flat: true
+    Material.roundedScale: theme.radius
+    Material.foreground: tone
+    background: Rectangle {
+        implicitWidth: 64
+        implicitHeight: button.Material.buttonHeight
+        radius: Math.min(4, theme.radius)
+        color: button.down ? Qt.rgba(button.tone.r, button.tone.g, button.tone.b, 0.25)
+             : button.hovered || button.visualFocus ? Qt.rgba(button.tone.r, button.tone.g, button.tone.b, 0.12)
+             : "transparent"
+        border.color: button.enabled ? button.tone : win.rule
+    }
+}

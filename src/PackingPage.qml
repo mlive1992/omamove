@@ -3,8 +3,8 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Packing, and how it ended (sketch screen 3). The parts are the one bold
-// thing here: each box fills as it is written and gets a tick once read back.
+// Packing, and how it ended (sketch screen 3): what's being copied, the bar,
+// then a line for each group, done, under way or waiting, and the read-back.
 Item {
     id: page
     readonly property bool running: backend.page === "packing"
@@ -28,178 +28,202 @@ Item {
         return Math.max(1, Math.ceil((backend.total - backend.done) / (backend.done / elapsed) / 60))
     }
     readonly property int parts: Math.max(backend.partCount, backend.partsVerified + (running ? 1 : 0))
+    // Which group is being written; every one before it is done.
+    readonly property int current: {
+        if (backend.page === "packed")
+            return backend.stages.length
+        for (let i = 0; i < backend.stages.length; ++i)
+            if (backend.stages[i].group === backend.workingGroup)
+                return i
+        return 0
+    }
+
+    // One line of the stage list: a mark, what it is, and how it stands.
+    component Stage: ColumnLayout {
+        id: stage
+        property string label
+        property string stand   // "done", "now", "waiting", "stopped" or "failed"
+        property string detail
+        Layout.fillWidth: true
+        spacing: 0
+
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: win.rule
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.topMargin: win.textSize * 0.5
+            Layout.bottomMargin: win.textSize * 0.5
+            Layout.leftMargin: win.textSize * 0.6
+            spacing: win.textSize * 0.6
+            Label {
+                Layout.preferredWidth: win.textSize
+                text: stage.stand === "done" ? "✓" : stage.stand === "now" ? "▸"
+                    : stage.stand === "failed" || stage.stand === "stopped" ? "✗" : "·"
+                color: stage.stand === "done" ? theme.colors.green
+                     : stage.stand === "failed" ? theme.colors.red
+                     : stage.stand === "now" ? theme.accent : win.dim
+            }
+            Label {
+                Layout.fillWidth: true
+                text: stage.label
+                elide: Text.ElideRight
+                color: stage.stand === "done" ? theme.colors.green
+                     : stage.stand === "now" ? theme.foreground : win.dim
+            }
+            Label {
+                Layout.preferredWidth: win.textSize * 18
+                text: stage.detail
+                elide: Text.ElideRight
+                color: win.dim
+            }
+        }
+    }
 
     ColumnLayout {
-        anchors.left: parent.left
-        anchors.top: parent.top
-        anchors.margins: win.gap * 2
-        width: Math.min(parent.width - win.gap * 4, win.textSize * 64)
-        spacing: win.gap * 0.8
+        anchors.fill: parent
+        spacing: 0
 
-        Label {
+        ScrollView {
+            id: scroll
             Layout.fillWidth: true
-            font.pixelSize: win.titleSize
-            font.weight: Font.DemiBold
-            wrapMode: Text.Wrap
-            text: backend.page === "packed" ? qsTr("Packed")
-                : backend.page === "stopped" ? qsTr("Packing stopped")
-                : backend.page === "failed" ? qsTr("Packing failed")
-                : qsTr("Packing")
-        }
-        Label {
-            objectName: "packingStatus"
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            color: backend.page === "failed" ? theme.colors.red : theme.foreground
-            text: backend.page === "packed" ? qsTr("Everything was written and read back. Take the folder below to the new computer.")
-                : backend.page === "stopped" ? qsTr("Pack again to the same folder today to carry on from the last checked part.")
-                : backend.page === "failed" ? backend.error
-                : backend.working !== "" ? qsTr("Copying %1").arg(backend.working)
-                : qsTr("Getting ready…")
-        }
+            Layout.fillHeight: true
+            contentWidth: availableWidth
 
-        // Bytes copied, as a bar and in words.
-        ColumnLayout {
-            Layout.fillWidth: true
-            visible: backend.page !== "packed"
-            spacing: 6
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: Math.round(win.textSize * 0.5)
-                radius: Math.min(2, theme.radius)
-                color: win.rule
-                Rectangle {
-                    width: parent.width * (backend.total > 0 ? Math.min(1, backend.done / backend.total) : 0)
-                    height: parent.height
-                    radius: parent.radius
-                    color: backend.page === "failed" ? theme.colors.red : theme.accent
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
+            ColumnLayout {
+                x: win.gap * 1.6
+                y: win.gap * 1.4
+                width: Math.min(scroll.availableWidth - win.gap * 3.2, win.textSize * 78)
+                spacing: win.gap * 0.8
+
                 Label {
-                    text: qsTr("%1 of %2").arg(win.formatSize(backend.done)).arg(win.formatSize(backend.total))
-                    color: win.dim
+                    Layout.fillWidth: true
+                    font.pixelSize: win.titleSize
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                    text: backend.page === "packed" ? qsTr("Packed")
+                        : backend.page === "stopped" ? qsTr("Packing stopped")
+                        : backend.page === "failed" ? qsTr("Packing failed")
+                        : qsTr("Packing…")
                 }
-                Item { Layout.fillWidth: true }
-                Label {
-                    visible: page.minutesLeft > 0
-                    text: qsTr("About %Ln minutes left", "", page.minutesLeft)
-                    color: win.dim
-                }
-            }
-        }
 
-        Label {
-            Layout.topMargin: win.gap * 0.5
-            text: qsTr("Parts")
-            font.pixelSize: win.headingSize
-            font.weight: Font.DemiBold
-        }
-        Flow {
-            objectName: "parts"
-            Layout.fillWidth: true
-            spacing: win.textSize * 0.6
-
-            Repeater {
-                model: page.parts
-                delegate: Rectangle {
-                    id: part
-                    required property int index
-                    readonly property bool checked: index < backend.partsVerified
-                    readonly property bool current: page.running && index === backend.partsVerified
-                    // Roughly how full the part being written is; read back, it is full.
-                    readonly property real fill: checked ? 1
-                        : current ? Math.max(0, Math.min(1, (backend.done - index * backend.partSize) / backend.partSize)) : 0
-
-                    width: win.textSize * 4.2
-                    height: win.textSize * 4.2
-                    radius: Math.min(4, theme.radius)
-                    color: "transparent"
-                    border.color: checked || current ? theme.accent : win.rule
-                    border.width: current ? 2 : 1
-                    clip: true
-
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: parent.height * part.fill
-                        color: part.checked ? theme.accent
-                             : Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.35)
-                        Behavior on height { NumberAnimation { duration: 300 } }
+                // What's being copied, and how far it has got.
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: win.gap
+                    Label {
+                        objectName: "packingStatus"
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        color: backend.page === "failed" ? theme.colors.red : theme.foreground
+                        text: backend.page === "packed" ? qsTr("Everything was written and read back. Take the folder below to the new computer.")
+                            : backend.page === "stopped" ? qsTr("Pack again to the same folder today to carry on from the last checked part.")
+                            : backend.page === "failed" ? backend.error
+                            : backend.working !== "" ? qsTr("Copying %1").arg(backend.working)
+                            : qsTr("Getting ready…")
                     }
                     Label {
-                        anchors.centerIn: parent
-                        text: part.checked ? "✓" : (part.index + 1).toLocaleString(Qt.locale(), 'f', 0)
-                        color: part.checked ? theme.accentForeground : win.dim
-                        font.pixelSize: part.checked ? win.headingSize : win.textSize
-                        font.bold: part.checked
+                        visible: backend.page !== "packed"
+                        color: win.dim
+                        text: page.minutesLeft > 0
+                              ? qsTr("%1 of %2 · about %Ln min left", "", page.minutesLeft).arg(win.formatSize(backend.done)).arg(win.formatSize(backend.total))
+                              : qsTr("%1 of %2").arg(win.formatSize(backend.done)).arg(win.formatSize(backend.total))
                     }
                 }
-            }
-        }
-        Label {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            color: win.dim
-            text: qsTr("%1 of %Ln parts written and read back", "", page.parts).arg(backend.partsVerified)
-        }
-
-        Label {
-            Layout.fillWidth: true
-            Layout.topMargin: win.gap * 0.5
-            visible: backend.packagePath !== "" && backend.page !== "failed"
-            text: backend.packagePath
-            elide: Text.ElideMiddle
-            font.weight: Font.DemiBold
-        }
-
-        ColumnLayout {
-            Layout.fillWidth: true
-            visible: backend.skipped.length > 0
-            spacing: 4
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                color: theme.colors.yellow
-                text: qsTr("%Ln files couldn't be read or kept changing, and are not in the package:", "", backend.skipped.length)
-            }
-            Repeater {
-                model: backend.skipped.slice(0, 8)
-                delegate: Label {
-                    required property string modelData
+                Rectangle {
                     Layout.fillWidth: true
-                    text: modelData
-                    elide: Text.ElideMiddle
-                    color: win.dim
-                    font.pixelSize: win.smallSize
+                    visible: backend.page !== "packed"
+                    implicitHeight: Math.round(win.textSize * 0.5)
+                    radius: Math.min(2, theme.radius)
+                    color: win.rule
+                    Rectangle {
+                        width: parent.width * (backend.total > 0 ? Math.min(1, backend.done / backend.total) : 0)
+                        height: parent.height
+                        radius: parent.radius
+                        color: backend.page === "failed" ? theme.colors.red : theme.accent
+                    }
                 }
-            }
-            Label {
-                visible: backend.skipped.length > 8
-                text: qsTr("and %Ln more", "", backend.skipped.length - 8)
-                color: win.dim
-                font.pixelSize: win.smallSize
+
+                ColumnLayout {
+                    objectName: "stages"
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Repeater {
+                        model: backend.stages
+                        delegate: Stage {
+                            required property var modelData
+                            required property int index
+                            label: modelData.label
+                            stand: index < page.current ? "done"
+                                 : index > page.current ? "waiting"
+                                 : page.running ? "now"
+                                 : backend.page === "failed" ? "failed" : "stopped"
+                            detail: stand === "done" ? qsTr("done")
+                                  : stand === "now" ? qsTr("part %1 of %2").arg(Math.min(backend.partsVerified + 1, page.parts)).arg(page.parts)
+                                  : stand === "waiting" ? qsTr("waiting")
+                                  : stand === "failed" ? qsTr("failed") : qsTr("stopped")
+                        }
+                    }
+                    Stage {
+                        label: qsTr("Read back and check every part")
+                        stand: backend.page === "packed" ? "done" : backend.partsVerified > 0 && page.running ? "now" : "waiting"
+                        detail: backend.page === "packed" ? qsTr("done")
+                              : qsTr("%1 of %2 checked").arg(backend.partsVerified).arg(page.parts)
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 1
+                        color: win.rule
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: backend.packagePath !== "" && backend.page === "packed"
+                    text: backend.packagePath
+                    elide: Text.ElideMiddle
+                    font.weight: Font.DemiBold
+                }
+
+                // What couldn't come along, in a box of its own.
+                Rectangle {
+                    Layout.fillWidth: true
+                    visible: backend.skipped.length > 0
+                    implicitHeight: skippedText.implicitHeight + win.textSize * 1.4
+                    color: win.chrome
+                    border.color: win.rule
+                    radius: Math.min(4, theme.radius)
+                    Label {
+                        id: skippedText
+                        anchors.fill: parent
+                        anchors.margins: win.textSize * 0.7
+                        wrapMode: Text.Wrap
+                        color: win.dim
+                        font.pixelSize: win.smallSize
+                        text: qsTr("Skipped %Ln items you can review later: %1", "", backend.skipped.length)
+                              .arg(backend.skipped.slice(0, 8).join(", ") + (backend.skipped.length > 8 ? ", …" : ""))
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: page.running
+                    wrapMode: Text.Wrap
+                    color: win.dim
+                    text: qsTr("You can keep working. Closing the window keeps packing in the background.")
+                }
+                Item { implicitHeight: win.gap }
             }
         }
 
-        Label {
-            Layout.fillWidth: true
-            Layout.topMargin: win.gap * 0.5
-            visible: page.running
-            wrapMode: Text.Wrap
-            color: win.dim
-            text: qsTr("You can keep working. Closing the window keeps packing in the background. Nothing on this computer is being changed.")
-        }
-
-        RowLayout {
-            Layout.topMargin: win.gap * 0.5
-            spacing: win.gap * 0.5
-            Button {
+        BottomBar {
+            OutlineButton {
                 objectName: "stopButton"
                 visible: page.running
                 text: qsTr("Stop")
-                Material.roundedScale: theme.radius
                 onClicked: backend.stop()
             }
             Button {
@@ -208,9 +232,14 @@ Item {
                 Material.roundedScale: theme.radius
                 onClicked: backend.backToStart()
             }
+            Item { Layout.fillWidth: true }
+            Label {
+                visible: page.running
+                text: qsTr("Nothing on this computer is being changed")
+                color: win.dim
+            }
             Button {
                 visible: !page.running
-                flat: true
                 text: qsTr("Quit")
                 Material.roundedScale: theme.radius
                 onClicked: Qt.quit()

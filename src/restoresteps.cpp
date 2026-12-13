@@ -17,6 +17,9 @@
 #include <QSet>
 #include <QThread>
 
+#include <csignal>
+#include <unistd.h>
+
 namespace {
 
 // Runs a command to its end, on the worker thread, returning its output.
@@ -269,7 +272,9 @@ void RestoreSteps::runInBackground(const QString &script, const std::function<vo
     file.setDirectWriteFallback(false);
     const QByteArray body = "#!/bin/bash\nstatus=" + quoted(status).toUtf8() + "\nexec >>" + quoted(logFile()).toUtf8()
         + " 2>&1 </dev/null\n" + env
-        + "trap 'code=$?; echo $code > \"$status.tmp\" && mv \"$status.tmp\" \"$status\"' EXIT\n" + script.toUtf8();
+        + "trap 'code=$?; echo $code > \"$status.tmp\" && mv \"$status.tmp\" \"$status\"' EXIT\n"
+        // Stopped by "Skip the rest", it still leaves its exit code behind.
+        + "trap 'exit 143' TERM\n" + script.toUtf8();
     if (!file.open(QIODevice::WriteOnly) || file.write(body) != body.size() || !file.commit()) {
         then(-1);
         return;
@@ -282,19 +287,42 @@ void RestoreSteps::runInBackground(const QString &script, const std::function<vo
         const int code = done.readAll().trimmed().toInt();
         done.remove();
         disconnect(*connection);
+        m_pid = 0;
         emit logChanged();
         then(code);
     });
-    if (!QProcess::startDetached(QStringLiteral("bash"), {path})) {
+    // Detached, it leads a session of its own, so "Skip the rest" can stop it with everything it started.
+    if (!QProcess::startDetached(QStringLiteral("bash"), {path}, {}, &m_pid)) {
         disconnect(*connection);
         then(-1);
     }
+}
+
+void RestoreSteps::skipRest()
+{
+    if (!m_running || m_step == Check)
+        return;
+    m_skip = true;
+    if (m_pid <= 0)
+        return;
+    // The script's whole group, which Qt's detaching made its own, so the command it waits on
+    // stops too and it ends at once. Never this app's own group.
+    const pid_t group = ::getpgid(pid_t(m_pid));
+    if (group > 0 && group != ::getpgrp())
+        ::kill(-group, SIGTERM);
+    else
+        ::kill(pid_t(m_pid), SIGTERM);
 }
 
 void RestoreSteps::finishStep(const Outcome &outcome)
 {
     Outcome o = outcome;
     o.finished = true;
+    if (m_skip.exchange(false)) {
+        o.ok = true;
+        o.error.clear();
+        o.notes << tr("You skipped the rest of this step.");
+    }
     m_outcomes.insert(m_step, o);
     m_running = false;
     save();
@@ -307,6 +335,7 @@ void RestoreSteps::run()
     if (m_running || m_step == Finish || needsPassword())
         return;
     m_running = true;
+    m_skip = false;
     const auto done = [this](const Outcome &outcome) { finishStep(outcome); };
     switch (m_step) {
     case Check:
@@ -509,7 +538,7 @@ RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, con
     options.items = ids;
     options.progress = [this](qint64 done, qint64 total) {
         QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
-        return true;
+        return !m_skip;
     };
     const Restore::Result result = Restore::restore(m_package, options);
     o.ok = result.status == Restore::Result::Done;

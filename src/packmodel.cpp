@@ -380,6 +380,23 @@ QList<Scanner::Item> PackModel::selectedItems() const
     return items;
 }
 
+QVariantList PackModel::packingGroups() const
+{
+    QVariantList groups;
+    for (const Row &row : m_rows) {
+        if (row.kind != QLatin1String("group"))
+            continue;
+        for (const int i : row.entries) {
+            const Entry &entry = m_entries[i];
+            if (entry.selected && !entry.filtered && (entry.item.files > 0 || !entry.item.tree.isEmpty())) {
+                groups << QVariantMap{{"group", entry.item.group}, {"label", translated(row.label)}};
+                break;
+            }
+        }
+    }
+    return groups;
+}
+
 QList<QPair<QString, QByteArray>> PackModel::report() const
 {
     QList<QPair<QString, QByteArray>> files;

@@ -3,9 +3,9 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// The restore, one step at a time (sketch screens 4 to 6). The rail of eight
-// steps on the left is the one bold thing: where the move is, at a glance.
-// The right side shows the current step's checklist, then how it went.
+// The restore, one step at a time (sketch screens 4 to 6): the eight steps down
+// the side, the current one filled; the step itself on the right; its buttons
+// in the bar along the bottom.
 Item {
     id: page
 
@@ -16,16 +16,17 @@ Item {
     readonly property var facts: restore.packageFacts
     // The steps that run Omarchy's commands in the background, with their output under "Show details".
     readonly property bool runsCommands: step === 1 || step === 2 || step === 3
+    readonly property bool canSkip: restore.running && step > 0 && step < 7
     property int currentRow: 0
     property bool details: false
 
-    readonly property var titles: [qsTr("Open and check"), qsTr("Safety snapshot"), qsTr("Apps"),
-        qsTr("Plugins and themes"), qsTr("Settings"), qsTr("Personal files"), qsTr("Secrets"), qsTr("Finish")]
+    readonly property var titles: [qsTr("Open & check"), qsTr("Safety snapshot"), qsTr("Apps"),
+        qsTr("Plugins & themes"), qsTr("Settings"), qsTr("Personal files"), qsTr("Secrets"), qsTr("Finish")]
     readonly property var headings: [qsTr("Check the package"), qsTr("Take a safety snapshot"), qsTr("Install your apps"),
         qsTr("Add your plugins and themes"), qsTr("Restore your settings"), qsTr("Copy your personal files"),
         qsTr("Restore your secrets"), qsTr("Your new install is ready")]
     readonly property var explanations: [
-        qsTr("Every part is read back and checked before anything is written, along with the Omarchy version and whether this computer is a fresh install."),
+        "",
         qsTr("A snapshot lets you roll the app installs back from the boot menu. It's taken with Omarchy's own command."),
         qsTr("Missing apps are installed with Omarchy's own commands, in the background. Apps already here are left as they are."),
         qsTr("Plugins run as unsandboxed code inside the Omarchy shell, so only the ones you tick are added: tick those you trust, and review their code before you switch them on. Themes from git are added with Omarchy's own command, and ones made by hand are copied from the package."),
@@ -36,7 +37,7 @@ Item {
     readonly property var runLabels: [qsTr("Check again"), qsTr("Take the snapshot"), qsTr("Install"),
         qsTr("Add them"), qsTr("Restore settings"), qsTr("Copy files"), qsTr("Restore secrets"), ""]
 
-    // What Enter does: the button drawn first in the row below.
+    // What Enter does: the main button in the bar.
     function primary() {
         if (restore.needsSudo && !restore.running) {
             if (sudoPassword.text !== "")
@@ -86,6 +87,16 @@ Item {
         sequence: "U"
         enabled: restore.active && !win.typing && page.step === 7 && restore.undone.putBack === undefined && !restore.undone.running
         onActivated: undoQuestion.open()
+    }
+    Shortcut {
+        sequence: "S"
+        enabled: restore.active && !win.typing && page.canSkip
+        onActivated: restore.skipRest()
+    }
+    Shortcut {
+        sequence: "O"
+        enabled: restore.active && !win.typing && page.step === 7
+        onActivated: restore.openReport()
     }
     Shortcut {
         sequence: "F"
@@ -165,441 +176,585 @@ Item {
         }
     }
 
-    RowLayout {
-        anchors.fill: parent
+    // A row of a table: a name, then what it says, with a rule above.
+    component Fact: ColumnLayout {
+        id: fact
+        property string name
+        property string value
+        property string mark
+        property color tone: theme.foreground
+        property color nameTone: theme.foreground
+        Layout.fillWidth: true
         spacing: 0
 
-        // The rail: the package, then the eight steps.
-        ColumnLayout {
-            objectName: "rail"
-            Layout.preferredWidth: win.textSize * 19
-            Layout.fillHeight: true
-            Layout.margins: win.gap * 1.5
-            spacing: win.textSize * 0.9
-
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: win.rule
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.topMargin: win.textSize * 0.5
+            Layout.bottomMargin: win.textSize * 0.5
+            Layout.leftMargin: win.textSize * 0.6
+            spacing: win.textSize * 0.6
             Label {
-                Layout.fillWidth: true
-                text: page.facts.hostname || restore.packageName
-                font.pixelSize: win.headingSize
+                visible: fact.mark !== ""
+                Layout.preferredWidth: win.textSize
+                Layout.alignment: Qt.AlignTop
+                text: fact.mark
+                color: fact.nameTone
+                font.bold: true
+            }
+            Label {
+                Layout.preferredWidth: win.textSize * (fact.mark !== "" ? 15 : 9)
+                Layout.alignment: Qt.AlignTop
+                text: fact.name
+                color: fact.nameTone
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
             }
             Label {
                 Layout.fillWidth: true
-                Layout.bottomMargin: win.gap * 0.5
-                visible: page.facts.created !== undefined && !isNaN(page.facts.created)
-                text: page.facts.created ? page.facts.created.toLocaleDateString(Qt.locale(), Locale.ShortFormat) : ""
-                color: win.dim
+                text: fact.value
+                color: fact.tone
+                wrapMode: Text.Wrap
             }
+        }
+    }
 
-            Repeater {
-                model: page.titles
-                delegate: RowLayout {
-                    id: railStep
-                    required property string modelData
-                    required property int index
-                    readonly property var o: restore.outcomes[index] || ({})
-                    readonly property bool current: index === page.step
-                    readonly property bool past: index < page.step
-                    Layout.fillWidth: true
-                    Accessible.role: Accessible.ListItem
-                    Accessible.name: past ? qsTr("Step %1, %2: done").arg(index + 1).arg(modelData)
-                                   : current ? qsTr("Step %1, %2: current").arg(index + 1).arg(modelData)
-                                   : qsTr("Step %1, %2").arg(index + 1).arg(modelData)
-                    spacing: win.textSize * 0.8
-
-                    Rectangle {
-                        implicitWidth: win.textSize * 2.2
-                        implicitHeight: win.textSize * 2.2
-                        radius: Math.min(4, theme.radius)
-                        color: railStep.past ? theme.accent : "transparent"
-                        border.color: railStep.current ? theme.accent : railStep.past ? theme.accent : win.rule
-                        border.width: railStep.current ? 2 : 1
-                        Label {
-                            anchors.centerIn: parent
-                            text: railStep.past ? "✓"
-                                : railStep.current && railStep.o.finished && !railStep.o.ok ? "✗"
-                                : (railStep.index + 1).toLocaleString(Qt.locale(), 'f', 0)
-                            color: railStep.past ? theme.accentForeground
-                                 : railStep.current && railStep.o.finished && !railStep.o.ok ? theme.colors.red
-                                 : railStep.current ? theme.accent : win.dim
-                            font.bold: railStep.past || railStep.current
-                        }
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        text: railStep.modelData
-                        color: railStep.current ? theme.foreground : win.dim
-                        font.weight: railStep.current ? Font.DemiBold : Font.Normal
-                        elide: Text.ElideRight
-                    }
-                }
+    // A box with a heading, for Paths and Undo.
+    component Box: Rectangle {
+        id: box
+        default property alias content: boxColumn.data
+        property string heading
+        Layout.fillWidth: true
+        implicitHeight: boxColumn.implicitHeight + win.textSize * 1.6
+        color: win.chrome
+        border.color: win.rule
+        radius: Math.min(4, theme.radius)
+        ColumnLayout {
+            id: boxColumn
+            x: win.textSize * 0.9
+            y: win.textSize * 0.8
+            width: parent.width - win.textSize * 1.8
+            spacing: win.textSize * 0.5
+            Label {
+                text: box.heading
+                font.weight: Font.DemiBold
             }
-            Item { Layout.fillHeight: true }
         }
+    }
 
-        Rectangle {
-            Layout.fillHeight: true
-            implicitWidth: 1
-            color: win.rule
-        }
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
 
-        // The step, or before it the password of an encrypted package (sketch screen 4b).
-        StackLayout {
+        RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: restore.needsPassword ? 1 : 0
+            spacing: 0
 
-        ScrollView {
-            id: scroll
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            contentWidth: availableWidth
+            // The eight steps: done ones ticked, the current one filled.
+            Rectangle {
+                objectName: "rail"
+                Layout.preferredWidth: win.textSize * 19
+                Layout.fillHeight: true
+                color: win.chrome
 
-            ColumnLayout {
-                x: win.gap * 2
-                y: win.gap * 1.5
-                width: Math.min(scroll.availableWidth - win.gap * 4, win.textSize * 60)
-                spacing: win.gap * 0.7
-
-                Label {
-                    visible: page.step < 7
-                    text: qsTr("Step %1 of %2").arg((page.step + 1).toLocaleString(Qt.locale(), 'f', 0)).arg((8).toLocaleString(Qt.locale(), 'f', 0))
-                    color: win.dim
-                }
-                Label {
-                    objectName: "stepHeading"
-                    Layout.fillWidth: true
-                    text: page.headings[page.step]
-                    font.pixelSize: win.titleSize
-                    font.weight: Font.DemiBold
-                    wrapMode: Text.Wrap
-                }
-                Label {
-                    Layout.fillWidth: true
-                    visible: text !== ""
-                    text: page.explanations[page.step]
-                    color: win.dim
-                    wrapMode: Text.Wrap
-                }
-
-                // The step's checklist: what it will bring, ticked or not, until it runs.
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.topMargin: win.gap * 0.3
-                    visible: rows.count > 0 && page.step < 7
-                    spacing: 2
+                Column {
+                    anchors.fill: parent
+                    anchors.topMargin: win.gap * 0.8
 
                     Repeater {
-                        id: rows
-                        objectName: "checklist"
-                        model: restore.checklist
+                        model: page.titles
                         delegate: Rectangle {
-                            id: row
-                            required property var modelData
+                            id: railStep
+                            required property string modelData
                             required property int index
-                            readonly property bool editable: !page.finished && !restore.running
-                            Layout.fillWidth: true
-                            implicitHeight: line.implicitHeight + win.textSize * 0.8
-                            Accessible.role: Accessible.CheckBox
-                            Accessible.name: row.modelData.label
-                            Accessible.description: row.modelData.detail
-                            Accessible.checkable: editable
-                            Accessible.checked: row.modelData.ticked
-                            Accessible.onToggleAction: restore.setTicked(row.modelData.id, !row.modelData.ticked)
-                            radius: Math.min(4, theme.radius)
-                            color: index === page.currentRow && editable ? theme.colors.selection : "transparent"
+                            readonly property var o: restore.outcomes[index] || ({})
+                            readonly property bool current: index === page.step && !restore.needsPassword
+                                                            || index === 0 && restore.needsPassword
+                            readonly property bool past: index < page.step && !restore.needsPassword
+                            // Secrets with no encryption have nothing to do.
+                            readonly property bool locked: index === 6 && !page.facts.encrypted && !restore.needsPassword
+                            width: parent.width
+                            height: Math.round(win.textSize * 2.6)
+                            color: current ? theme.accent : "transparent"
+                            Accessible.role: Accessible.ListItem
+                            Accessible.name: past ? qsTr("Step %1, %2: done").arg(index + 1).arg(modelData)
+                                           : current ? qsTr("Step %1, %2: current").arg(index + 1).arg(modelData)
+                                           : qsTr("Step %1, %2").arg(index + 1).arg(modelData)
 
-                            RowLayout {
-                                id: line
-                                anchors.fill: parent
-                                anchors.leftMargin: win.textSize * 0.6
+                            Label {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.leftMargin: win.gap * 0.8
                                 anchors.rightMargin: win.textSize * 0.6
-                                spacing: win.textSize * 0.8
-                                TickBox {
-                                    check: row.modelData.ticked ? 2 : 0
-                                    opacity: row.editable ? 1 : 0.6
-                                }
-                                Label {
-                                    Layout.maximumWidth: line.width * 0.6
-                                    text: row.modelData.label
-                                    wrapMode: Text.Wrap
-                                }
-                                Label {
-                                    Layout.fillWidth: true
-                                    text: row.modelData.detail
-                                    color: win.dim
-                                    wrapMode: Text.Wrap
-                                }
-                                TagPill {
-                                    visible: row.modelData.hardware
-                                    kind: "hardware"
-                                }
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                enabled: row.editable
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    page.currentRow = row.index
-                                    restore.setTicked(row.modelData.id, !row.modelData.ticked)
-                                }
+                                anchors.verticalCenter: parent.verticalCenter
+                                elide: Text.ElideRight
+                                text: (railStep.past ? "✓ " : railStep.current ? "▸ " : railStep.locked ? "🔒 " : "· ")
+                                      + (railStep.index + 1).toLocaleString(Qt.locale(), 'f', 0) + " " + railStep.modelData
+                                color: railStep.current ? theme.accentForeground
+                                     : railStep.past ? theme.colors.green
+                                     : win.dim
+                                font.weight: railStep.current ? Font.DemiBold : Font.Normal
                             }
                         }
                     }
                 }
+            }
+            Rectangle {
+                Layout.fillHeight: true
+                implicitWidth: 1
+                color: win.rule
+            }
 
-                // The password for Omarchy's commands, asked once, before the first step that needs it.
+            // The step, or before it the password of an encrypted package (sketch screen 4b).
+            StackLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                currentIndex: restore.needsPassword ? 1 : 0
+
+            ScrollView {
+                id: scroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+
                 ColumnLayout {
-                    objectName: "sudoPanel"
-                    Layout.fillWidth: true
-                    Layout.maximumWidth: win.textSize * 44
-                    Layout.topMargin: win.gap * 0.3
-                    visible: restore.needsSudo && !restore.running
-                    spacing: win.gap * 0.4
+                    x: win.gap * 1.2
+                    y: win.gap * 1.2
+                    width: Math.min(scroll.availableWidth - win.gap * 2.4, win.textSize * 64)
+                    spacing: win.gap * 0.7
 
                     Label {
+                        objectName: "stepHeading"
                         Layout.fillWidth: true
-                        text: qsTr("Your password")
+                        text: page.step === 0 && page.finished && page.ok && page.facts.hostname
+                              ? qsTr("%1 · %2").arg(page.facts.hostname)
+                                    .arg(page.facts.created ? page.facts.created.toLocaleDateString(Qt.locale(), Locale.ShortFormat) : restore.packageName)
+                              : page.headings[page.step]
+                        font.pixelSize: win.titleSize
                         font.weight: Font.DemiBold
-                    }
-                    PasswordInput {
-                        id: sudoPassword
-                        objectName: "sudoPassword"
-                        placeholderText: qsTr("The password you use for sudo")
-                        enabled: !restore.sudoChecking
-                        // Hidden once the password is held: what was typed goes, and so does the focus.
-                        onVisibleChanged: {
-                            const hadFocus = activeFocus
-                            text = ""
-                            if (visible)
-                                forceActiveFocus()
-                            else if (hadFocus)
-                                page.forceActiveFocus()
-                        }
-                    }
-                    Label {
-                        objectName: "sudoError"
-                        Layout.fillWidth: true
-                        visible: restore.sudoError !== ""
-                        text: restore.sudoError
-                        color: theme.colors.red
                         wrapMode: Text.Wrap
                     }
                     Label {
                         Layout.fillWidth: true
-                        text: qsTr("Omarchy's commands ask for it with sudo. Omamove asks once, keeps it in memory only, hands it to them when they ask, and forgets it once the apps are installed.")
+                        visible: text !== ""
+                        text: page.step === 0 && !(page.finished && page.ok)
+                              ? qsTr("Every part is read back and checked before anything is written, along with the Omarchy version and whether this computer is a fresh install.")
+                              : page.explanations[page.step]
                         color: win.dim
                         wrapMode: Text.Wrap
                     }
-                }
 
-                // Running: Omarchy's commands in the background, or here with a bar.
-                RowLayout {
-                    Layout.fillWidth: true
-                    visible: restore.running
-                    spacing: win.gap * 0.6
-                    BusyIndicator {
-                        implicitWidth: win.textSize * 2.4
-                        implicitHeight: win.textSize * 2.4
-                        running: restore.running
-                    }
-                    Label {
+                    // Step 1, checked: what the package is, and what that means here.
+                    ColumnLayout {
+                        objectName: "checkFacts"
                         Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        text: page.runsCommands ? qsTr("Running Omarchy's commands. This can take a while for many apps.")
-                            : restore.total > 0 ? qsTr("%1 of %2").arg(win.formatSize(restore.done)).arg(win.formatSize(restore.total))
-                            : qsTr("Working…")
-                    }
-                }
-                Rectangle {
-                    Layout.fillWidth: true
-                    visible: restore.running && !page.runsCommands && restore.total > 0
-                    implicitHeight: Math.round(win.textSize * 0.5)
-                    radius: Math.min(2, theme.radius)
-                    color: win.rule
-                    Rectangle {
-                        width: parent.width * Math.min(1, restore.done / Math.max(1, restore.total))
-                        height: parent.height
-                        radius: parent.radius
-                        color: theme.accent
-                    }
-                }
+                        visible: page.step === 0 && page.finished && page.ok
+                        spacing: 0
+                        readonly property bool sameUser: !page.facts.user || page.facts.user === backend.userName
 
-                // What Omarchy's commands print, hidden until asked for.
-                Button {
-                    id: detailsButton
-                    objectName: "detailsButton"
-                    visible: page.runsCommands && restore.log !== ""
-                    flat: true
-                    text: page.details ? qsTr("Hide details (D)") : qsTr("Show details (D)")
-                    Material.roundedScale: theme.radius
-                    onClicked: page.details = !page.details
-                }
-                ScrollView {
-                    id: logView
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: win.textSize * 22
-                    visible: detailsButton.visible && page.details
-                    clip: true
-                    background: Rectangle {
+                        Fact {
+                            name: qsTr("Integrity")
+                            value: "✓ " + qsTr("%Ln parts, all files match their checksums", "", page.facts.parts || 0)
+                            tone: theme.colors.green
+                        }
+                        Fact {
+                            visible: !!page.facts.omarchyVersion
+                            name: qsTr("Omarchy")
+                            value: backend.omarchyVersion
+                                   ? "✓ " + qsTr("Made on %1, restoring on %2").arg(page.facts.omarchyVersion).arg(backend.omarchyVersion)
+                                   : qsTr("Made on %1").arg(page.facts.omarchyVersion)
+                            tone: theme.colors.green
+                        }
+                        Fact {
+                            name: qsTr("Encryption")
+                            value: page.facts.encrypted ? "✓ " + qsTr("Encrypted") : qsTr("Not encrypted — the Secrets step is skipped")
+                            tone: page.facts.encrypted ? theme.colors.green : win.dim
+                        }
+                        Fact {
+                            visible: !!page.facts.user
+                            name: qsTr("Username")
+                            value: parent.sameUser ? qsTr("Same: %1").arg(backend.userName)
+                                                   : qsTr("Different: %1 → %2").arg(page.facts.user).arg(backend.userName)
+                            tone: parent.sameUser ? win.dim : theme.colors.yellow
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: 1
+                            color: win.rule
+                        }
+                    }
+
+                    // The move to another home, step 1 only.
+                    Box {
+                        id: rewrite
+                        objectName: "rewritePreview"
+                        visible: page.step === 0 && page.ok && restore.preview.from !== undefined
+                        heading: qsTr("Paths will be rewritten")
+                        property bool open: false
+
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            color: win.dim
+                            text: qsTr("%1 becomes your home folder inside %Ln files.", "", (restore.preview.rewritten || []).length)
+                                    .arg(restore.preview.from || "")
+                                  + ((restore.preview.renamed || []).length > 0
+                                     ? " " + qsTr("%Ln folders named after it are renamed.", "", (restore.preview.renamed || []).length) : "")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            visible: (restore.preview.notRewritten || []).length > 0
+                            wrapMode: Text.Wrap
+                            color: theme.colors.yellow
+                            text: qsTr("%Ln binary files mention it and are copied unchanged.", "", (restore.preview.notRewritten || []).length)
+                        }
+                        Button {
+                            flat: true
+                            text: rewrite.open ? qsTr("Hide the files (F)") : qsTr("Show the files (F)")
+                            Material.roundedScale: theme.radius
+                            onClicked: rewrite.open = !rewrite.open
+                        }
+                        Lines {
+                            shown: rewrite.open
+                            items: (restore.preview.rewritten || []).concat(restore.preview.renamed || [])
+                            limit: 200
+                        }
+                    }
+
+                    // The step's checklist, in a frame: what it will bring, ticked or not, then how each went.
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: rows.count > 0 && page.step > 0 && page.step < 7
+                        implicitHeight: table.implicitHeight + 2
                         color: "transparent"
                         border.color: win.rule
                         radius: Math.min(4, theme.radius)
+
+                        ColumnLayout {
+                            id: table
+                            x: 1
+                            y: 1
+                            width: parent.width - 2
+                            spacing: 0
+
+                            Repeater {
+                                id: rows
+                                objectName: "checklist"
+                                model: restore.checklist
+                                delegate: Rectangle {
+                                    id: row
+                                    required property var modelData
+                                    required property int index
+                                    readonly property bool editable: !page.finished && !restore.running
+                                    Layout.fillWidth: true
+                                    implicitHeight: line.implicitHeight + win.textSize * 1.1
+                                    Accessible.role: Accessible.CheckBox
+                                    Accessible.name: row.modelData.label
+                                    Accessible.description: row.modelData.detail
+                                    Accessible.checkable: editable
+                                    Accessible.checked: row.modelData.ticked
+                                    Accessible.onToggleAction: restore.setTicked(row.modelData.id, !row.modelData.ticked)
+                                    color: index === page.currentRow && editable ? theme.colors.selection : "transparent"
+
+                                    Rectangle {
+                                        visible: row.index > 0
+                                        width: parent.width
+                                        height: 1
+                                        color: win.rule
+                                    }
+                                    RowLayout {
+                                        id: line
+                                        anchors.fill: parent
+                                        anchors.leftMargin: win.textSize * 0.8
+                                        anchors.rightMargin: win.textSize * 0.8
+                                        spacing: win.textSize * 0.8
+                                        TickBox {
+                                            check: row.modelData.ticked ? 2 : 0
+                                            opacity: row.editable ? 1 : 0.6
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: row.modelData.label
+                                            font.weight: Font.DemiBold
+                                            wrapMode: Text.Wrap
+                                        }
+                                        TagPill {
+                                            visible: row.modelData.hardware
+                                            kind: "hardware"
+                                        }
+                                        Label {
+                                            Layout.maximumWidth: line.width * 0.5
+                                            horizontalAlignment: Text.AlignRight
+                                            text: !row.modelData.ticked ? qsTr("not ticked")
+                                                : page.finished ? qsTr("done")
+                                                : restore.running ? qsTr("under way")
+                                                : row.modelData.detail
+                                            color: win.dim
+                                            wrapMode: Text.Wrap
+                                        }
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        enabled: row.editable
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            page.currentRow = row.index
+                                            restore.setTicked(row.modelData.id, !row.modelData.ticked)
+                                        }
+                                    }
+                                }
+                            }
+                            // What couldn't be done, inside the same frame.
+                            Repeater {
+                                model: page.finished ? (page.outcome.failed || []).slice(0, 20) : []
+                                delegate: Rectangle {
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: failedLine.implicitHeight + win.textSize * 0.9
+                                    color: win.chrome
+                                    Rectangle {
+                                        width: parent.width
+                                        height: 1
+                                        color: win.rule
+                                    }
+                                    RowLayout {
+                                        id: failedLine
+                                        anchors.fill: parent
+                                        anchors.leftMargin: win.textSize * 2.6
+                                        anchors.rightMargin: win.textSize * 0.8
+                                        spacing: win.textSize * 0.6
+                                        Label {
+                                            Layout.alignment: Qt.AlignTop
+                                            text: "✗"
+                                            color: theme.colors.red
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: modelData
+                                            color: theme.colors.red
+                                            wrapMode: Text.Wrap
+                                        }
+                                        Label {
+                                            Layout.alignment: Qt.AlignTop
+                                            text: page.step === 4 ? qsTr("new error") : qsTr("skipped")
+                                            color: win.dim
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    TextArea {
-                        objectName: "log"
-                        readOnly: true
-                        selectByMouse: true
-                        wrapMode: TextEdit.WrapAnywhere
-                        text: restore.log
-                        color: win.dim
-                        background: null
-                        // Follows the newest output, like a terminal.
-                        onTextChanged: cursorPosition = length
-                    }
-                }
 
-                // How the step went.
-                Label {
-                    objectName: "stepError"
-                    Layout.fillWidth: true
-                    visible: page.finished && !page.ok && page.step < 7
-                    text: page.outcome.error || ""
-                    color: theme.colors.red
-                    wrapMode: Text.Wrap
-                }
-                Lines {
-                    shown: page.step === 0 && page.finished && page.ok
-                    items: [qsTr("Every part was read back and matches its checksum."),
-                            page.facts.encrypted ? qsTr("Encrypted.") : qsTr("Not encrypted, so there are no secrets to restore.")]
-                    mark: "✓"
-                    markColor: theme.colors.green
-                }
-                Lines {
-                    shown: page.finished && page.step < 7
-                    items: page.outcome.notes || []
-                    mark: "!"
-                    markColor: theme.colors.yellow
-                }
-                Lines {
-                    shown: page.finished && page.step < 7
-                    heading: page.step === 0 ? qsTr("What shows this computer is in use:")
-                           : page.step === 4 ? qsTr("New errors:")
-                           : qsTr("Skipped:")
-                    items: page.outcome.failed || []
-                    mark: "✗"
-                    markColor: theme.colors.red
-                }
-                Lines {
-                    shown: page.finished && page.step < 7
-                    heading: qsTr("Already here, so kept as they are:")
-                    items: page.outcome.skipped || []
-                    markColor: win.dim
-                }
-
-                // The move to another home, step 1 only.
-                SidePanel {
-                    id: rewrite
-                    objectName: "rewritePreview"
-                    visible: page.step === 0 && page.ok && restore.preview.from !== undefined
-                    heading: qsTr("Paths will be rewritten")
-                    property bool open: false
-
-                    Label {
+                    // The password for Omarchy's commands, asked once, before the first step that needs it.
+                    ColumnLayout {
+                        objectName: "sudoPanel"
                         Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        text: qsTr("%1 becomes your home folder inside %Ln files.", "", (restore.preview.rewritten || []).length)
-                                .arg(restore.preview.from || "")
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        visible: (restore.preview.renamed || []).length > 0
-                        wrapMode: Text.Wrap
-                        text: qsTr("%Ln folders named after it are renamed.", "", (restore.preview.renamed || []).length)
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        visible: (restore.preview.notRewritten || []).length > 0
-                        wrapMode: Text.Wrap
-                        color: theme.colors.yellow
-                        text: qsTr("%Ln binary files mention it and are copied unchanged.", "", (restore.preview.notRewritten || []).length)
-                    }
-                    Button {
-                        flat: true
-                        text: rewrite.open ? qsTr("Hide the files (F)") : qsTr("Show the files (F)")
-                        Material.roundedScale: theme.radius
-                        onClicked: rewrite.open = !rewrite.open
-                    }
-                    Lines {
-                        shown: rewrite.open
-                        items: (restore.preview.rewritten || []).concat(restore.preview.renamed || [])
-                        limit: 200
-                    }
-                }
+                        Layout.maximumWidth: win.textSize * 44
+                        Layout.topMargin: win.gap * 0.3
+                        visible: restore.needsSudo && !restore.running
+                        spacing: win.gap * 0.4
 
-                // Finish: a line per step, then what needs the user, then Undo.
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: page.step === 7
-                    spacing: win.textSize * 0.5
-
-                    Repeater {
-                        model: [1, 2, 3, 4, 5, 6]
-                        delegate: RowLayout {
-                            id: summary
-                            required property int modelData
-                            readonly property var o: restore.outcomes[modelData] || ({})
-                            // Secrets with no encryption had nothing to do: skipped, not a warning.
-                            readonly property bool skipped: modelData === 6 && !page.facts.encrypted
-                            readonly property bool trouble: !skipped && ((o.failed || []).length > 0 || (o.notes || []).length > 0)
+                        Label {
                             Layout.fillWidth: true
-                            spacing: win.textSize * 0.8
-                            Label {
-                                text: summary.skipped ? "–" : summary.trouble ? "!" : "✓"
-                                color: summary.skipped ? win.dim : summary.trouble ? theme.colors.yellow : theme.colors.green
-                                font.bold: true
+                            text: qsTr("Your password")
+                            font.weight: Font.DemiBold
+                        }
+                        PasswordInput {
+                            id: sudoPassword
+                            objectName: "sudoPassword"
+                            placeholderText: qsTr("The password you use for sudo")
+                            enabled: !restore.sudoChecking
+                            // Hidden once the password is held: what was typed goes, and so does the focus.
+                            onVisibleChanged: {
+                                const hadFocus = activeFocus
+                                text = ""
+                                if (visible)
+                                    forceActiveFocus()
+                                else if (hadFocus)
+                                    page.forceActiveFocus()
                             }
-                            Label {
-                                Layout.preferredWidth: win.textSize * 16
-                                text: page.titles[summary.modelData]
-                                font.weight: Font.DemiBold
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                wrapMode: Text.Wrap
-                                color: win.dim
-                                text: (summary.o.failed || []).length > 0 ? qsTr("%Ln things couldn't be done", "", summary.o.failed.length)
-                                    : (summary.o.notes || []).length > 0 ? summary.o.notes[summary.o.notes.length - 1]
-                                    : summary.o.written > 0 && (summary.o.skipped || []).length > 0
-                                    ? qsTr("%1 files written; %2 already here were kept")
-                                          .arg(summary.o.written.toLocaleString(Qt.locale(), 'f', 0))
-                                          .arg(summary.o.skipped.length.toLocaleString(Qt.locale(), 'f', 0))
-                                    : summary.o.written > 0 ? qsTr("%Ln files written", "", summary.o.written)
-                                    : qsTr("Done")
-                            }
+                        }
+                        Label {
+                            objectName: "sudoError"
+                            Layout.fillWidth: true
+                            visible: restore.sudoError !== ""
+                            text: restore.sudoError
+                            color: theme.colors.red
+                            wrapMode: Text.Wrap
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Omarchy's commands ask for it with sudo. Omamove asks once, keeps it in memory only, hands it to them when they ask, and forgets it once the apps are installed.")
+                            color: win.dim
+                            wrapMode: Text.Wrap
                         }
                     }
 
-                    Lines {
-                        Layout.topMargin: win.gap * 0.5
-                        heading: qsTr("Needs you")
-                        items: {
-                            let all = []
-                            for (let i = 1; i < 7; ++i)
-                                all = all.concat((restore.outcomes[i] || {}).failed || [])
-                            return all
+                    // Running: Omarchy's commands in the background, or here with a bar.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: restore.running
+                        spacing: win.gap * 0.6
+                        BusyIndicator {
+                            implicitWidth: win.textSize * 2.4
+                            implicitHeight: win.textSize * 2.4
+                            running: restore.running
                         }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: page.step === 0 ? qsTr("Reading back every part…")
+                                : page.runsCommands ? qsTr("Running Omarchy's commands. This can take a while for many apps.")
+                                : restore.total > 0 ? qsTr("%1 of %2").arg(win.formatSize(restore.done)).arg(win.formatSize(restore.total))
+                                : qsTr("Working…")
+                        }
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: restore.running && !page.runsCommands && restore.total > 0
+                        implicitHeight: Math.round(win.textSize * 0.5)
+                        radius: Math.min(2, theme.radius)
+                        color: win.rule
+                        Rectangle {
+                            width: parent.width * Math.min(1, restore.done / Math.max(1, restore.total))
+                            height: parent.height
+                            radius: parent.radius
+                            color: theme.accent
+                        }
+                    }
+
+                    // What Omarchy's commands print, hidden until asked for.
+                    Button {
+                        id: detailsButton
+                        objectName: "detailsButton"
+                        visible: page.runsCommands && restore.log !== ""
+                        flat: true
+                        text: page.details ? qsTr("Hide details (D)") : qsTr("Show details (D)")
+                        Material.roundedScale: theme.radius
+                        onClicked: page.details = !page.details
+                    }
+                    ScrollView {
+                        id: logView
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: win.textSize * 22
+                        visible: detailsButton.visible && page.details
+                        clip: true
+                        background: Rectangle {
+                            color: win.chrome
+                            border.color: win.rule
+                            radius: Math.min(4, theme.radius)
+                        }
+                        TextArea {
+                            objectName: "log"
+                            readOnly: true
+                            selectByMouse: true
+                            wrapMode: TextEdit.WrapAnywhere
+                            text: restore.log
+                            color: win.dim
+                            background: null
+                            // Follows the newest output, like a terminal.
+                            onTextChanged: cursorPosition = length
+                        }
+                    }
+
+                    // How the step went.
+                    Label {
+                        objectName: "stepError"
+                        Layout.fillWidth: true
+                        visible: page.finished && !page.ok && page.step < 7
+                        text: page.outcome.error || ""
+                        color: theme.colors.red
+                        wrapMode: Text.Wrap
+                    }
+                    Lines {
+                        shown: page.finished && page.step < 7
+                        items: page.outcome.notes || []
+                        mark: "!"
+                        markColor: theme.colors.yellow
+                    }
+                    Lines {
+                        // With a checklist, what failed is listed inside its frame.
+                        shown: page.finished && page.step < 7 && (rows.count === 0 || page.step === 0)
+                        heading: page.step === 0 ? qsTr("What shows this computer is in use:")
+                               : page.step === 4 ? qsTr("New errors:")
+                               : qsTr("Skipped:")
+                        items: page.outcome.failed || []
                         mark: "✗"
                         markColor: theme.colors.red
                     }
+                    Lines {
+                        shown: page.finished && page.step < 7
+                        heading: qsTr("Already here, so kept as they are:")
+                        items: page.outcome.skipped || []
+                        markColor: win.dim
+                    }
 
-                    SidePanel {
-                        Layout.topMargin: win.gap * 0.5
+                    // Finish: a line per step, what needs the user, then Undo.
+                    ColumnLayout {
+                        objectName: "summary"
+                        Layout.fillWidth: true
+                        visible: page.step === 7
+                        spacing: 0
+
+                        Repeater {
+                            model: [2, 3, 4, 5, 6]
+                            delegate: Fact {
+                                required property int modelData
+                                readonly property var o: restore.outcomes[modelData] || ({})
+                                // Secrets with no encryption had nothing to do: skipped, not a warning.
+                                readonly property bool skipped: modelData === 6 && !page.facts.encrypted
+                                readonly property bool trouble: !skipped && (o.failed || []).length > 0
+                                mark: skipped ? "–" : trouble ? "!" : "✓"
+                                name: page.titles[modelData]
+                                nameTone: skipped ? win.dim : trouble ? theme.colors.yellow : theme.colors.green
+                                tone: win.dim
+                                value: skipped ? qsTr("skipped (package not encrypted)")
+                                    : (o.failed || []).length > 0 ? qsTr("%Ln things couldn't be done", "", o.failed.length)
+                                    : o.written > 0 && (o.skipped || []).length > 0
+                                    ? qsTr("%1 files written; %2 already here were kept")
+                                          .arg(o.written.toLocaleString(Qt.locale(), 'f', 0))
+                                          .arg(o.skipped.length.toLocaleString(Qt.locale(), 'f', 0))
+                                    : o.written > 0 ? qsTr("%Ln files written", "", o.written)
+                                    : (o.notes || []).length > 0 ? o.notes[o.notes.length - 1]
+                                    : qsTr("done")
+                            }
+                        }
+                        Fact {
+                            readonly property var needs: {
+                                let all = []
+                                const snapshot = restore.outcomes[1] || {}
+                                if (snapshot.finished && !snapshot.ok)
+                                    all.push(qsTr("no safety snapshot"))
+                                for (let i = 2; i < 7; ++i)
+                                    all = all.concat((restore.outcomes[i] || {}).failed || [])
+                                return all
+                            }
+                            visible: needs.length > 0
+                            mark: "!"
+                            name: qsTr("Needs you")
+                            nameTone: theme.colors.yellow
+                            tone: win.dim
+                            value: needs.join(" · ")
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: 1
+                            color: win.rule
+                        }
+                    }
+
+                    Box {
+                        visible: page.step === 7
                         heading: qsTr("Undo")
                         Label {
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
+                            color: win.dim
                             text: restore.undone.running ? qsTr("Taking the restore back…")
                                 : restore.undone.putBack !== undefined
                                   ? qsTr("Undone: %1 files put back and %2 removed.").arg(restore.undone.putBack).arg(restore.undone.removed)
@@ -609,151 +764,152 @@ Item {
                             heading: qsTr("Changed since the restore, so left as they are:")
                             items: restore.undone.kept || []
                         }
-                        Button {
+                        OutlineButton {
                             objectName: "undoButton"
                             visible: restore.undone.putBack === undefined
                             enabled: !restore.undone.running
                             text: qsTr("Undo restore (U)")
-                            Material.roundedScale: theme.radius
                             onClicked: undoQuestion.open()
                         }
                     }
-                }
 
-                // The step's buttons; the first is what Enter does.
-                RowLayout {
-                    Layout.topMargin: win.gap * 0.5
-                    visible: !restore.running
-                    spacing: win.gap * 0.5
-
-                    Button {
-                        id: primaryButton
-                        objectName: "primaryButton"
-                        highlighted: true
-                        visible: !restore.undone.running
-                        enabled: !(restore.needsSudo && (sudoPassword.text === "" || restore.sudoChecking))
-                        text: page.step === 7 ? (restore.undone.putBack !== undefined ? qsTr("Done") : qsTr("Log out to finish"))
-                            : restore.sudoChecking ? qsTr("Checking…")
-                            : !page.finished ? page.runLabels[page.step]
-                            : page.ok ? qsTr("Next: %1").arg(page.titles[page.step + 1])
-                            : page.step === 0 ? qsTr("Close this package")
-                            : qsTr("Try again")
-                        Material.roundedScale: theme.radius
-                        onClicked: page.primary()
-                        // Material picks its own caption color on a highlighted button; this one reads on any accent.
-                        contentItem: Label {
-                            text: primaryButton.text
-                            font: primaryButton.font
-                            color: primaryButton.enabled ? theme.accentForeground : win.dim
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: page.step > 0 && page.step < 7
+                        wrapMode: Text.Wrap
+                        color: win.dim
+                        text: qsTr("If the app closes or the computer restarts, the restore carries on at this step.")
                     }
-                    Button {
-                        visible: page.step === 1 && page.finished && !page.ok
-                        text: qsTr("Go on without a snapshot (G)")
-                        Material.roundedScale: theme.radius
-                        onClicked: restore.skipSnapshot()
-                    }
-                    Button {
-                        objectName: "revertButton"
-                        visible: page.step === 4 && page.finished && (page.outcome.failed || []).length > 0
-                        text: qsTr("Take these settings back (T)")
-                        Material.roundedScale: theme.radius
-                        onClicked: restore.revertSettings()
-                    }
-                    Button {
-                        visible: page.step === 0 && page.ok
-                        flat: true
-                        text: qsTr("Close this package")
-                        Material.roundedScale: theme.radius
-                        onClicked: restore.close()
-                    }
+                    Item { implicitHeight: win.gap }
                 }
-                Label {
-                    Layout.fillWidth: true
-                    visible: page.step > 0 && page.step < 7
-                    wrapMode: Text.Wrap
-                    color: win.dim
-                    text: qsTr("If the app closes or the computer restarts, the restore carries on at this step.")
-                }
-                Item { implicitHeight: win.gap }
             }
-        }
-
-        ColumnLayout {
-            objectName: "passwordPanel"
-            spacing: win.gap * 0.7
 
             ColumnLayout {
-                Layout.leftMargin: win.gap * 2
-                Layout.topMargin: win.gap * 1.5
-                Layout.maximumWidth: win.textSize * 44
+                objectName: "passwordPanel"
                 spacing: win.gap * 0.7
 
-                Label {
-                    Layout.fillWidth: true
-                    text: qsTr("This package is encrypted")
-                    font.pixelSize: win.titleSize
-                    font.weight: Font.DemiBold
-                    wrapMode: Text.Wrap
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: qsTr("Type the password it was packed with. Nothing in it can be read until then.")
-                    color: win.dim
-                    wrapMode: Text.Wrap
-                }
-                PasswordInput {
-                    id: password
-                    objectName: "restorePassword"
-                    placeholderText: qsTr("Password")
-                    enabled: !restore.unlocking
-                    focus: restore.needsPassword
-                    onVisibleChanged: if (visible) { text = ""; forceActiveFocus() }
-                }
-                Label {
-                    objectName: "passwordError"
-                    Layout.fillWidth: true
-                    visible: restore.passwordError !== ""
-                    text: restore.passwordError
-                    color: theme.colors.red
-                    wrapMode: Text.Wrap
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: qsTr("The password is kept in memory only while the app runs. If the restore carries on after a restart, it asks again.")
-                    color: win.dim
-                    wrapMode: Text.Wrap
-                }
-                RowLayout {
-                    spacing: win.gap * 0.5
-                    Button {
-                        id: openButton
-                        highlighted: true
-                        enabled: password.text !== "" && !restore.unlocking
-                        text: restore.unlocking ? qsTr("Opening…") : qsTr("Open")
-                        Material.roundedScale: theme.radius
-                        onClicked: page.primary()
-                        contentItem: Label {
-                            text: openButton.text
-                            font: openButton.font
-                            color: openButton.enabled ? theme.accentForeground : win.dim
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
+                ColumnLayout {
+                    Layout.leftMargin: win.gap * 1.2
+                    Layout.topMargin: win.gap * 1.2
+                    Layout.maximumWidth: win.textSize * 44
+                    spacing: win.gap * 0.7
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: "🔒 " + qsTr("This package is encrypted")
+                        font.pixelSize: win.titleSize
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.Wrap
                     }
-                    Button {
-                        flat: true
+                    Label {
+                        Layout.fillWidth: true
+                        text: restore.packageName
+                        color: win.dim
+                        elide: Text.ElideRight
+                    }
+                    PasswordInput {
+                        id: password
+                        objectName: "restorePassword"
+                        placeholderText: qsTr("Password")
                         enabled: !restore.unlocking
-                        text: qsTr("Close this package")
-                        Material.roundedScale: theme.radius
-                        onClicked: restore.close()
+                        focus: restore.needsPassword
+                        onVisibleChanged: if (visible) { text = ""; forceActiveFocus() }
                     }
+                    Label {
+                        objectName: "passwordError"
+                        Layout.fillWidth: true
+                        visible: restore.passwordError !== ""
+                        text: restore.passwordError
+                        color: theme.colors.red
+                        wrapMode: Text.Wrap
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("The password is kept in memory only while the app runs. If the restore carries on after a restart, it asks again.")
+                        color: win.dim
+                        font.pixelSize: win.smallSize
+                        wrapMode: Text.Wrap
+                    }
+                }
+                Item { Layout.fillHeight: true }
+            }
+            }
+        }
+
+        BottomBar {
+            // The way back or aside, on the left.
+            Button {
+                visible: restore.needsPassword
+                enabled: !restore.unlocking
+                text: qsTr("Choose another package")
+                Material.roundedScale: theme.radius
+                onClicked: {
+                    restore.close()
+                    restore.open()
                 }
             }
-            Item { Layout.fillHeight: true }
-        }
+            Button {
+                visible: !restore.needsPassword && page.step === 0 && !restore.running
+                text: qsTr("Close this package")
+                Material.roundedScale: theme.radius
+                onClicked: restore.close()
+            }
+            Button {
+                objectName: "skipButton"
+                visible: page.canSkip
+                text: qsTr("Skip the rest of this step (S)")
+                Material.roundedScale: theme.radius
+                onClicked: restore.skipRest()
+            }
+            Button {
+                visible: page.step === 1 && page.finished && !page.ok && !restore.running
+                text: qsTr("Go on without a snapshot (G)")
+                Material.roundedScale: theme.radius
+                onClicked: restore.skipSnapshot()
+            }
+            Button {
+                objectName: "revertButton"
+                visible: page.step === 4 && page.finished && (page.outcome.failed || []).length > 0 && !restore.running
+                text: qsTr("Take these settings back (T)")
+                Material.roundedScale: theme.radius
+                onClicked: restore.revertSettings()
+            }
+            Button {
+                objectName: "reportButton"
+                visible: page.step === 7 && !restore.needsPassword
+                text: qsTr("Open full report (O)")
+                Material.roundedScale: theme.radius
+                onClicked: restore.openReport()
+            }
+            Item { Layout.fillWidth: true }
+
+            // The way on, on the right: what Enter does.
+            Button {
+                id: primaryButton
+                objectName: "primaryButton"
+                highlighted: true
+                visible: !restore.undone.running
+                enabled: restore.needsPassword ? password.text !== "" && !restore.unlocking
+                       : !restore.running && !(restore.needsSudo && (sudoPassword.text === "" || restore.sudoChecking))
+                text: restore.needsPassword ? (restore.unlocking ? qsTr("Opening…") : qsTr("Open"))
+                    : page.step === 7 ? (restore.undone.putBack !== undefined ? qsTr("Done") : qsTr("Log out to finish"))
+                    : restore.sudoChecking ? qsTr("Checking…")
+                    : restore.running ? qsTr("Next: %1").arg(page.titles[page.step + 1])
+                    : !page.finished ? page.runLabels[page.step]
+                    : page.ok ? (page.step === 0 ? qsTr("Continue to safety snapshot") : qsTr("Next: %1").arg(page.titles[page.step + 1]))
+                    : page.step === 0 ? qsTr("Close this package")
+                    : qsTr("Try again")
+                Material.roundedScale: theme.radius
+                onClicked: page.primary()
+                // Material picks its own caption color on a highlighted button; this one reads on any accent.
+                contentItem: Label {
+                    text: primaryButton.text
+                    font: primaryButton.font
+                    color: primaryButton.enabled ? theme.accentForeground : win.dim
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+            }
         }
     }
 

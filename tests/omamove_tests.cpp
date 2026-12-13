@@ -212,7 +212,9 @@ QString fakeCommands(const QString &dir, const QString &home) {
     for (auto it = scripts.begin(); it != scripts.end(); ++it) {
         const QString path = bin + '/' + it.key();
         write(path, QString("#!/bin/bash\nF=%1\nH=%2\necho \"%3 $*\" >> \"$F/log\"\n"
-                            "fails() { grep -qx '%3' \"$F/fail\" 2>/dev/null; }\n%4\n")
+                            "fails() { grep -qx '%3' \"$F/fail\" 2>/dev/null; }\n"
+                            // A command named in slow hangs, for "Skip the rest of this step".
+                            "grep -qx '%3' \"$F/slow\" 2>/dev/null && sleep 60\n%4\n")
                         .arg(fake, home, it.key(), it.value()).toUtf8());
         QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     }
@@ -300,6 +302,15 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     *items = {"personal:Docs", "apps.app", "omarchy.state", "handmade.themes.mine", "reinstall.webapps", "reinstall.repo", "reinstall.aur",
               "reinstall.flatpak", "reinstall.plugins", "plugin:weather", "reinstall.themes"};
     return dir + "/package/test-2026-12-12.omamove";
+}
+
+// With OMAMOVE_SHOTS set to a folder, the window tests save a picture of each screen there, to look at.
+void shot(QQuickWindow *window, const QString &name) {
+    const QString folder = qEnvironmentVariable("OMAMOVE_SHOTS");
+    if (!folder.isEmpty()) {
+        QTest::qWait(300);
+        window->grabWindow().save(folder + '/' + name + ".png");
+    }
 }
 
 // Runs the current step to its end, giving the fake sudo's password first when the step needs it.
@@ -656,6 +667,10 @@ private slots:
         QVERIFY(QFile::exists(folder + '/' + backend.packageName() + ".omamove"));
         QVERIFY(backend.partsVerified() >= 1);
         QCOMPARE(backend.done(), backend.total());
+        // The packing screen's stages: each group with something ticked, and the one written last.
+        QVERIFY(!backend.stages().isEmpty());
+        QCOMPARE(backend.stages().value(0).toMap().value("label").toString(), QString("Personal files"));
+        QVERIFY(!backend.workingGroup().isEmpty());
 
         // The secret stayed home: it is locked while encryption is off.
         QProcess list;
@@ -1328,6 +1343,41 @@ private slots:
         qputenv("PATH", path);
     }
 
+    void restoreStepCanBeSkipped() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        const QString home = dir.filePath("home/anna");
+        QDir().mkpath(home);
+        const QString fake = fakeCommands(dir.path(), home);
+        RestoreSteps steps({home, home + "/.local/state/omamove/restore", dir.filePath("omarchy"), dir.filePath("skel")});
+        QString error;
+        QVERIFY2(steps.start(index, items, &error), qPrintable(error));
+        QVERIFY(runStep(steps));
+        steps.next();
+        QVERIFY(runStep(steps));
+        steps.next();
+        QCOMPARE(steps.step(), RestoreSteps::Apps);
+
+        // The first install hangs; skipping stops it at once, and the step ends as done, with a note.
+        write(fake + "/slow", "omarchy-pkg-add\n");
+        QSignalSpy finished(&steps, &RestoreSteps::stepFinished);
+        steps.run();
+        QTRY_VERIFY_WITH_TIMEOUT(readFile(fake + "/log").contains("omarchy-pkg-add steam"), 10000);
+        QElapsedTimer clock;
+        clock.start();
+        steps.skipRest();
+        QVERIFY(finished.wait(10000));
+        QVERIFY(clock.elapsed() < 10000);
+        const RestoreSteps::Outcome apps = steps.outcome(RestoreSteps::Apps);
+        QVERIFY(apps.ok);
+        QVERIFY(apps.notes.contains("You skipped the rest of this step."));
+        // Nothing after the hung install ran.
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-webapp-install"));
+        qputenv("PATH", path);
+    }
+
     void restoreStepsCarryOnAfterRestarting() {
         QTemporaryDir dir;
         const QByteArray path = qgetenv("PATH");
@@ -1767,12 +1817,14 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
         QCOMPARE(item(window->contentItem(), "stepHeading")->property("text").toString(), QString("Check the package"));
         QTRY_VERIFY(item(window->contentItem(), "rewritePreview")->isVisible());
+        shot(window, "r1-check");
         QCOMPARE(restore.preview().value("rewritten").toStringList(), QStringList({".config/app/paths.conf"}));
 
         // Enter goes on to the snapshot, which asks for the password first.
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(restore.step(), int(RestoreSteps::Snapshot));
         QTRY_VERIFY(item(window->contentItem(), "sudoPassword")->hasActiveFocus());
+        shot(window, "r2-password");
         for (const char c : QByteArray("nope"))
             QTest::keyClick(window, c);
         QTest::keyClick(window, Qt::Key_Return);
@@ -1785,9 +1837,11 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
         // What the snapshot command printed is there under Show details.
         QTRY_VERIFY(item(window->contentItem(), "detailsButton")->isVisible());
+        shot(window, "r2-done");
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(restore.step(), int(RestoreSteps::Apps));
 
+        shot(window, "r3-apps");
         // The apps' checklist: Space unticks the first line, the repository packages.
         QCOMPARE(restore.checklist().value(0).toMap().value("id").toString(), QString("reinstall.repo"));
         QTest::keyClick(window, Qt::Key_Space);
@@ -1798,6 +1852,7 @@ private slots:
         QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-add"));
         QTest::keyClick(window, Qt::Key_Return);
 
+        shot(window, "r3-apps-done");
         QTest::keyClick(window, Qt::Key_Return);  // plugins and themes
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
         QTest::keyClick(window, Qt::Key_Return);
@@ -1824,6 +1879,17 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(restore.step(), int(RestoreSteps::Finish));
         QCOMPARE(item(window->contentItem(), "stepHeading")->property("text").toString(), QString("Your new install is ready"));
+        shot(window, "r8-finish");
+        // The full report lists every step and how it went.
+        const QByteArray report = readFile(restore.writeReport());
+        QVERIFY2(report.contains("6. Personal files: done"), report.constData());
+        QVERIFY(report.contains("3. Apps: done"));
+        // Seen from the start screen, the finished restore is the last one, still undoable.
+        {
+            RestoreFlow start(nullptr, home, dir.filePath("omarchy"), dir.filePath("skel"));
+            QVERIFY(start.lastRestore().value("finished").toBool());
+            QCOMPARE(start.lastRestore().value("name").toString(), QString("test-2026-12-12"));
+        }
 
         // U asks to undo; Escape keeps everything.
         auto *question = window->findChild<QObject *>("undoQuestion");
@@ -2017,6 +2083,18 @@ private slots:
         QTRY_VERIFY(button->isEnabled());
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
+        shot(window, "p2-choose");
+        if (!qEnvironmentVariableIsEmpty("OMAMOVE_SHOTS")) {
+            // Only to look at: the packing screen, then how it ended.
+            backend.pack();
+            shot(window, "p3-packing");
+            QTRY_COMPARE_WITH_TIMEOUT(backend.page(), QString("packed"), 30000);
+            shot(window, "p3-packed");
+            backend.backToStart();
+            shot(window, "p1-start");
+            QCoreApplication::removeTranslator(&translator);
+            return;
+        }
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

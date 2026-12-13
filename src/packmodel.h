@@ -63,6 +63,8 @@ public:
 
     // What the writer packs, and the files it stores under report/.
     QList<Scanner::Item> selectedItems() const;
+    // The groups that have something to pack, in the order they're written: [{group, label}].
+    QVariantList packingGroups() const;
     QList<QPair<QString, QByteArray>> report() const;
 
 signals:

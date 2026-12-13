@@ -25,6 +25,23 @@ cmake --install build --prefix ~/.local
 
 | Key | Action |
 |---|---|
+| `P` | Pack this computer |
+| `R` | Restore from a package |
+| `↑` `↓` | Move through the list |
+| `Space` | Tick or untick the selected line |
+| `←` `→` | Close or open a group |
+| `C` | Show everything, or only what changed |
+| `S` | Choose where to save the package; while restoring, skip the rest of a step |
+| `E` | Turn encryption on or off |
+| `Ctrl+Enter` | Pack |
+| `Enter` | Run the restore step, or go on to the next |
+| `G` | Go on without a snapshot |
+| `T` | Take the restored settings back |
+| `D` | Show the details of Omarchy's commands |
+| `F` | Show the files whose paths are rewritten |
+| `O` | Open the full restore report |
+| `U` | Undo the restore |
+| `Esc` | Go back |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
 

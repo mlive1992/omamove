@@ -237,6 +237,8 @@ void Backend::pack()
     m_done = 0;
     m_total = m_model.selectedSize();
     m_working.clear();
+    m_workingGroup.clear();
+    m_stages = m_model.packingGroups();
     m_partsVerified = 0;
     m_skipped.clear();
     m_error.clear();
@@ -264,8 +266,10 @@ void Backend::pack()
     options.working = [this](const QJsonObject &item) {
         const QString app = item.value("app").toString(), label = item.value("label").toString();
         const QString text = app.isEmpty() ? translated(label) : tr("%1: %2").arg(translated(app), translated(label));
-        QMetaObject::invokeMethod(this, [this, text] {
+        const QString group = item.value("group").toString();
+        QMetaObject::invokeMethod(this, [this, text, group] {
             m_working = text;
+            m_workingGroup = group;
             emit progressChanged();
         }, Qt::QueuedConnection);
     };
