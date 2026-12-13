@@ -203,7 +203,9 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"omarchy-theme-install", "fails && exit 1; mkdir -p \"$H/.config/omarchy/themes/$(basename \"$1\" .git)\""},
         {"omarchy-theme-set", "true"},
         {"omarchy-icons-set", "[ \"$1\" = arcade ]"},
-        {"hyprctl", "case $1 in configerrors) cat \"$F/errors\" 2>/dev/null || echo 'no errors';; reload) [ -f \"$F/errors-after\" ] && cp \"$F/errors-after\" \"$F/errors\"; true;; esac"},
+        {"hyprctl", "[ \"$1\" = reload ] && [ -f \"$F/errors-after\" ] && cp \"$F/errors-after\" \"$F/errors\"; true"},
+        // Checks the config as Hyprland does: its log first, then the result.
+        {"Hyprland", "printf 'DEBUG ]: log\\n\\n======== Config parsing result:\\n\\n'; cat \"$F/errors\" 2>/dev/null || echo 'config ok'"},
         {"omarchy-shell", "true"},
         {"omarchy-show-done", "true"},
         {"systemctl", "fails && exit 1; true"},
@@ -832,7 +834,11 @@ private slots:
 
     void hyprlandErrorsCountEachErrorOnce() {
         // A Lua error's search paths and stack trace are indented under it: one error, not many.
-        const QByteArray text = "/home/me/.config/hypr/hyprland.lua:75: module 'hypr.extras' not found:\n"
+        // Hyprland's own log comes first, then the result.
+        const QByteArray text = "DEBUG ]: [Config::initConfigManager] [cfg] Regular config at /home/me/.config/hypr/hyprland.lua\n"
+                                "ERR ]: [IPC::Socket2::CUnixImpl::CUnixImpl] Couldn't bind the Hyprland Socket 2. (3) IPC will not work.\n\n\n"
+                                "======== Config parsing result:\n\n"
+                                "/home/me/.config/hypr/hyprland.lua:75: module 'hypr.extras' not found:\n"
                                 "\tno field package.preload['hypr.extras']\n"
                                 "\tno file '/home/me/.config/hypr/extras.lua'\n"
                                 "stack traceback:\n"
@@ -841,7 +847,8 @@ private slots:
                                 "config option <general:gaps> does not exist\n";
         QCOMPARE(hyprlandErrors(text), QSet<QString>({"/home/me/.config/hypr/hyprland.lua:75: module 'hypr.extras' not found:",
                                                        "config option <general:gaps> does not exist"}));
-        QVERIFY(hyprlandErrors("no errors\n").isEmpty());
+        QVERIFY(hyprlandErrors("DEBUG ]: x\n\n======== Config parsing result:\n\nconfig ok\n").isEmpty());
+        QVERIFY(hyprlandErrors("Hyprland printed no result\n").isEmpty());
     }
 
     void scannerSortsAFakeHome() {
@@ -2051,6 +2058,8 @@ private slots:
 
         shot(window, "r3-apps-done");
         QTest::keyClick(window, Qt::Key_Return);  // plugins and themes
+        // The web app the Apps step just added is here now, but it stays among what was restored.
+        QVERIFY(restore.items().contains("webapp:HEY"));
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
         QTest::keyClick(window, Qt::Key_Return);
 

@@ -18,6 +18,7 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,6 +30,30 @@ namespace PackageWriter {
 namespace {
 
 const auto tr = [](const char *text) { return QCoreApplication::translate("PackageWriter", text); };
+
+// Why a write to the package's folder failed, in words the user can act on. Asked before the
+// half-written part is removed, so the space it took still counts against the drive.
+QString writeFailure(const QString &folder)
+{
+    const QStorageInfo storage(folder);
+    // One byte, flushed to the drive itself: the error it meets says what's wrong.
+    const QByteArray probe = QFile::encodeName(QDir(folder).filePath(QStringLiteral(".omamove-probe")));
+    int error = 0;
+    const int fd = ::open(probe.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        error = errno;
+    } else {
+        if (::write(fd, "x", 1) != 1 || ::fsync(fd) != 0)
+            error = errno;
+        ::close(fd);
+        ::unlink(probe.constData());
+    }
+    if (error == ENOSPC || (storage.isValid() && storage.isReady() && storage.bytesAvailable() < 16 * 1024 * 1024))
+        return tr("The drive is full. Free some space on it or pick another drive, then go back to the list and pack again.");
+    if (error == EIO || error == ENODEV || error == ENXIO || error == EROFS)
+        return tr("The drive stopped answering; it may have been unplugged. Plug it back in, then go back to the list and pack again: it carries on from the last checked part.");
+    return tr("Could not write to %1.").arg(folder);
+}
 
 constexpr qint64 SmallFile = 64 * 1024 * 1024;  // read whole first, so a change can be read again
 constexpr qint64 Block = 4 * 1024 * 1024;
@@ -372,7 +397,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         QSaveFile list(paths.files());
         list.setDirectWriteFallback(false);
         if (!QDir().mkpath(options.folder) || !list.open(QIODevice::WriteOnly)) {
-            result.error = tr("Could not write to %1.").arg(options.folder);
+            result.error = writeFailure(options.folder);
             return result;
         }
         if (!options.password.isEmpty()) {
@@ -394,7 +419,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         }
         QFile records(paths.records());
         if (!list.commit() || !records.open(QIODevice::WriteOnly) || !saveJson(paths.progress(), toJson(state))) {
-            result.error = tr("Could not write to %1.").arg(options.folder);
+            result.error = writeFailure(options.folder);
             return result;
         }
     }
@@ -410,7 +435,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         Sink sink;
         ArchivePtr a(nullptr, archive_write_free);
         if (!sink.open(paths.part(number), state.recipient, QIODevice::WriteOnly | QIODevice::NewOnly) || !(a = openWriter(&sink))) {
-            result.error = tr("Could not write to %1.").arg(options.folder);
+            result.error = writeFailure(options.folder);
             return result;
         }
         // Drops the part being written; the checkpoint still names the last good one.
@@ -422,7 +447,6 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
             result.status = error.isNull() ? Result::Cancelled : Result::Failed;
             return result;
         };
-        const QString writeError = tr("Could not write to %1.").arg(options.folder);
 
         QByteArray records;
         QHash<QString, QByteArray> members;
@@ -475,7 +499,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
                 }
                 const QString linkTarget = QFile::decodeName(QByteArray(raw, qsizetype(length)));
                 if (!writeHeader(a.get(), name, st, 0, linkTarget))
-                    return fail(writeError);
+                    return fail(writeFailure(options.folder));
                 record(planned, name, st, QCryptographicHash::hash({}, QCryptographicHash::Sha256).toHex(), 0, 0, 0, linkTarget);
                 used += HeaderAllowance;
                 ++next.next;
@@ -496,7 +520,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
                         next.changed << planned.path;
                     } else {
                         if (!writeHeader(a.get(), name, st, data.size()) || !writeData(a.get(), data.constData(), data.size()))
-                            return fail(writeError);
+                            return fail(writeFailure(options.folder));
                         record(planned, name, st, QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex(),
                                data.size(), 0, 0, {}, &data);
                         used += cost;
@@ -533,7 +557,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
             }
             const QString memberName = pieces ? pieceName(name, piece) : name;
             if (!writeHeader(a.get(), memberName, st, length))
-                return fail(writeError);
+                return fail(writeFailure(options.folder));
             // shortcut: a streamed file that changes while read is kept but marked changed, not read
             // again; reading files over 64 MB twice is slow, revisit if that turns out to matter.
             QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -547,7 +571,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
                 const bool written = writeData(a.get(), buffer.constData(), buffer.size());
                 hashing.wait();
                 if (!written)
-                    return fail(writeError);
+                    return fail(writeFailure(options.folder));
                 left -= buffer.size();
                 next.done += buffer.size();
                 if (options.progress && !options.progress(next.done, total))
@@ -574,12 +598,12 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         if (members.isEmpty()) {  // only skipped files were left: no part for them
             fail({});
             if (!saveJson(paths.progress(), toJson(next)))
-                return fail(writeError);
+                return fail(writeFailure(options.folder));
             state = next;
             continue;
         }
         if (archive_write_close(a.get()) != ARCHIVE_OK || !sink.finish())
-            return fail(writeError);
+            return fail(writeFailure(options.folder));
         a.reset();
         sink.file.close();
         const QByteArray rawSha256 = sink.hash.result().toHex();
@@ -588,13 +612,13 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
 
         QFile recordFile(paths.records());
         if (!recordFile.open(QIODevice::Append) || recordFile.write(records) != records.size() || !syncAndForget(recordFile))
-            return fail(writeError);
+            return fail(writeFailure(options.folder));
         next.recordsSize = recordFile.size();
         next.parts.append(QJsonObject{{"file", QFileInfo(paths.part(number)).fileName()},
                                       {"size", QFileInfo(paths.part(number)).size()},
                                       {"sha256", QString::fromLatin1(rawSha256)}});
         if (!saveJson(paths.progress(), toJson(next)))
-            return fail(writeError);
+            return fail(writeFailure(options.folder));
         state = next;
         if (options.verified)
             options.verified(int(number));
@@ -605,7 +629,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     {
         QFile recordFile(paths.records());
         if (!recordFile.open(QIODevice::ReadOnly)) {
-            result.error = tr("Could not write to %1.").arg(options.folder);
+            result.error = writeFailure(options.folder);
             return result;
         }
         while (!recordFile.atEnd()) {
@@ -651,7 +675,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
             && readmeFile.commit();
         if (!written || !QFile::rename(indexTemp, paths.base)) {
             QFile::remove(indexTemp);
-            result.error = tr("Could not write to %1.").arg(options.folder);
+            result.error = writeFailure(options.folder);
             return result;
         }
     }

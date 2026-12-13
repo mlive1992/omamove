@@ -37,15 +37,20 @@ QByteArray output(const QString &program, const QStringList &arguments, int *cod
 
 }  // namespace
 
-// Each of Hyprland's errors by its first line: a Lua error's search paths and stack trace
-// follow it indented, and are part of the same error, not more of them.
+// Each error `Hyprland --verify-config` reports, by its first line: what comes before its
+// "Config parsing result:" line is Hyprland's own log, and a Lua error's search paths and
+// stack trace follow it indented, part of the same error, not more of them.
 QSet<QString> hyprlandErrors(const QByteArray &text)
 {
     QSet<QString> set;
-    for (const QString &line : QString::fromUtf8(text).split('\n', Qt::SkipEmptyParts)) {
+    const QString all = QString::fromUtf8(text);
+    const qsizetype result = all.indexOf(QLatin1String("Config parsing result:"));
+    if (result < 0)
+        return set;
+    for (const QString &line : all.mid(result).split('\n', Qt::SkipEmptyParts).mid(1)) {
         const QString trimmed = line.trimmed();
         if (trimmed.isEmpty() || line.front().isSpace() || trimmed == QLatin1String("stack traceback:")
-            || trimmed.contains(QLatin1String("no errors"), Qt::CaseInsensitive))
+            || trimmed == QLatin1String("config ok"))
             continue;
         set.insert(trimmed);
     }
@@ -886,9 +891,9 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
 RestoreSteps::Outcome RestoreSteps::settings()
 {
     // Only errors the new settings bring count; ones already there are not ours (§11a).
-    // shortcut: Hyprland's "no errors" line is dropped by its wording; compare
-    // structured output if hyprctl gains a JSON form for config errors.
-    const auto errors = [] { return hyprlandErrors(output(QStringLiteral("hyprctl"), {"configerrors"})); };
+    // Hyprland checks its config in a process of its own: `hyprctl configerrors` stays empty
+    // for Lua errors in Hyprland 0.57, while the running session shows them.
+    const auto errors = [] { return hyprlandErrors(output(QStringLiteral("Hyprland"), {"--verify-config"})); };
     const QSet<QString> before = errors();
     Outcome o = restoreGroups({"omarchy", "apps", "agents", "browsers", "other"}, QStringLiteral("settings"));
     if (!o.ok)

@@ -354,8 +354,12 @@ void RestoreFlow::runIfNothingToChoose()
         // shortcut: pacman -Qq and flatpak list run on the GUI thread, a fraction of a second; move them to a worker if that shows.
         m_present = RestoreSteps::presentChoices(m_steps.package(), m_home);
         m_presentStep = current;
+        // Only this step's own rows: by Plugins & themes, the web apps Apps just added are here too.
+        const QStringList mine = current == RestoreSteps::Apps ? QStringList{"app:", "webapp:"} : QStringList{"theme:", "plugin:"};
         QStringList items = m_steps.items();
-        items.removeIf([&](const QString &id) { return m_present.contains(id); });
+        items.removeIf([&](const QString &id) {
+            return m_present.contains(id) && std::any_of(mine.begin(), mine.end(), [&](const QString &p) { return id.startsWith(p); });
+        });
         m_steps.setItems(items);
         emit changed();
     }

@@ -18,7 +18,7 @@
 class QFileSystemWatcher;
 class QThread;
 
-// Hyprland's config errors, one per error, by its first line.
+// The config errors `Hyprland --verify-config` reports, one per error, by its first line.
 QSet<QString> hyprlandErrors(const QByteArray &text);
 
 class RestoreSteps : public QObject {
