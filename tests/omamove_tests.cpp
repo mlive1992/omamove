@@ -203,6 +203,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"hyprctl", "case $1 in configerrors) cat \"$F/errors\" 2>/dev/null || echo 'no errors';; reload) [ -f \"$F/errors-after\" ] && cp \"$F/errors-after\" \"$F/errors\"; true;; esac"},
         {"omarchy-shell", "true"},
         {"omarchy-show-done", "true"},
+        {"systemctl", "fails && exit 1; true"},
     };
     for (auto it = scripts.begin(); it != scripts.end(); ++it) {
         const QString path = bin + '/' + it.key();
@@ -1782,7 +1783,7 @@ private slots:
         QDir().mkpath(home);
         put(home, ".local/share/keyrings/Default_keyring.keyring", "new empty keyring\n");
         put(home, ".config/mimeapps.list", "[Default Applications]\ntext/html=chromium.desktop\n");
-        fakeCommands(dir.path(), home);
+        const QString fake = fakeCommands(dir.path(), home);
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
@@ -1859,8 +1860,9 @@ private slots:
         QCOMPARE(readFile(home + "/.config/mimeapps.list"), QByteArray("[Default Applications]\ntext/html=brave.desktop\n"));
         QCOMPARE(readFile(home + "/.config/chromium/Default/Login Data"), QByteArray("logins\n"));
         QCOMPARE(again.outcomes().value(RestoreSteps::Secrets).toMap().value("notes").toStringList(),
-                 QStringList({"Your login keyring takes over once you log out and back in.",
-                              "It has a password of its own: your old computer's login password, unless you changed it. Use that when asked to unlock it."}));
+                 QStringList({"It has a password of its own: your old computer's login password, unless you changed it. Use that when asked to unlock it."}));
+        // The keyring service is restarted, so the restored keyring is used without logging out.
+        QVERIFY(readFile(fake + "/log").contains("systemctl --user restart gnome-keyring-daemon.service\n"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

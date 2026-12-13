@@ -311,7 +311,7 @@
   "You can keep working. Closing the window keeps packing in the background. Nothing on this computer is being changed.": "You can keep working. Closing the window keeps packing in the background. Nothing on this computer is being changed.",
   "Your files are copied into your home folder and each one is checked. A file that's already here is kept and listed.": "Your files are copied into your home folder and each one is checked. A file that's already here is kept and listed.",
   "Your home folder was %1 and is now %2.": "Your home folder was %1 and is now %2.",
-  "Your login keyring takes over once you log out and back in.": "Your login keyring takes over once you log out and back in.",
+  "Your login keyring takes over after the computer restarts.": "Your login keyring takes over after the computer restarts.",
   "Your new install is ready": "Your new install is ready",
   "Zen": "Zen"
 }

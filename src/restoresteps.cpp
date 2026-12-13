@@ -299,8 +299,12 @@ void RestoreSteps::run()
             Outcome o = restoreGroups({QStringLiteral("secrets"), QStringLiteral("agents"), QStringLiteral("browsers")},
                                       QStringLiteral("secrets"));
             if (o.ok && m_items.contains(QStringLiteral("secret.keyring"))) {
-                // The keyring service keeps the first login's keyring open until the session ends.
-                o.notes << tr("Your login keyring takes over once you log out and back in.");
+                // The keyring service holds the first login's empty keyring, and outlives a
+                // quick log out, so it's restarted to load the restored one now.
+                int code = -1;
+                output(QStringLiteral("systemctl"), {"--user", "restart", "gnome-keyring-daemon.service"}, &code);
+                if (code != 0)
+                    o.notes << tr("Your login keyring takes over after the computer restarts.");
                 // Omarchy's keyring has no password and is stored as plain text; one with a
                 // password of its own starts with this header and stays locked with it.
                 const QDir keyrings(m_config.home + QStringLiteral("/.local/share/keyrings"));
