@@ -493,6 +493,26 @@ private slots:
         QTRY_VERIFY(helper->isFinished());
         delete helper;
         QCOMPARE(got, QByteArray("s3cret\n"));
+
+        // As sudo runs it: a separate process, through a link to this very program, gets it.
+        QTemporaryDir dir;
+        const auto ask = [&](const QString &helper) {
+            QProcess process;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(Askpass::socketVariable, server.socket());
+            process.setProcessEnvironment(env);
+            process.start(helper, {"[sudo] password: "});
+            // Waits with the event loop running, so this thread's server can answer.
+            if (!QTest::qWaitFor([&] { return process.state() == QProcess::NotRunning; }, 15000))
+                return QByteArray("timed out");
+            return process.exitCode() == 0 ? process.readAllStandardOutput() : QByteArray();
+        };
+        QVERIFY(QFile::link(QCoreApplication::applicationFilePath(), dir.filePath(Askpass::helperName)));
+        QCOMPARE(ask(dir.filePath(Askpass::helperName)), QByteArray("s3cret\n"));
+        // Any other program is turned away, even a copy of this one.
+        QDir().mkpath(dir.filePath("copy"));
+        QVERIFY(QFile::copy(QCoreApplication::applicationFilePath(), dir.filePath(QString("copy/") + Askpass::helperName)));
+        QCOMPARE(ask(dir.filePath(QString("copy/") + Askpass::helperName)), QByteArray());
         // Forgotten, there is nothing left to ask.
         const QString socket = server.socket();
         server.forget();
@@ -2013,5 +2033,17 @@ private slots:
     }
 };
 
+// Run under the helper's name, the test program asks for the password the way the app's helper does,
+// so a separate process can be tested as a caller.
+#define main testMain
 QTEST_MAIN(OmamoveTests)
+#undef main
+int main(int argc, char *argv[])
+{
+    if (argc > 0 && QFileInfo(QString::fromLocal8Bit(argv[0])).fileName() == QLatin1String(Askpass::helperName)) {
+        QCoreApplication helper(argc, argv);
+        return Askpass::answer();
+    }
+    return testMain(argc, argv);
+}
 #include "omamove_tests.moc"

@@ -1,14 +1,30 @@
 #include "askpass.h"
 
 #include <QCoreApplication>
+#include <QFile>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QStandardPaths>
 #include <QUuid>
 
 #include <cstdio>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace Askpass {
+
+// Only Omamove's own helper gets the password: the caller must be this user, running this very
+// program (the helper is a link to it). The kernel vouches for the caller's user and process.
+static bool trusted(const QLocalSocket *client)
+{
+    ucred caller{};
+    socklen_t size = sizeof caller;
+    if (getsockopt(int(client->socketDescriptor()), SOL_SOCKET, SO_PEERCRED, &caller, &size) != 0
+        || caller.uid != getuid())
+        return false;
+    const QString self = QFile::symLinkTarget(QStringLiteral("/proc/self/exe"));
+    return !self.isEmpty() && QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(caller.pid)) == self;
+}
 
 int answer()
 {
@@ -62,7 +78,8 @@ bool Server::hold(const QByteArray &password)
     connect(m_server, &QLocalServer::newConnection, this, [this] {
         while (QLocalSocket *client = m_server->nextPendingConnection()) {
             connect(client, &QLocalSocket::disconnected, client, &QObject::deleteLater);
-            client->write(m_password + '\n');
+            if (trusted(client))
+                client->write(m_password + '\n');
             client->disconnectFromServer();
         }
     });
