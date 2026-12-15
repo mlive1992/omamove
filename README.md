@@ -43,7 +43,7 @@ a snapshot first and an undo afterwards.
   left off.
 - **Your password stays in memory.** The sudo password is asked once and kept in memory only:
   never on disk, on the command line or in the environment. Nothing from a package is ever run.
-- **Never copied:** the boot menu, snapshots, fingerprints and disk layout belong to the old
+- **Never copied:** the boot menu, snapshots, fingerprints, disk layout and changes to system files in `/etc` belong to the old
   computer. They're written down in the package, to set up again by hand.
 - **Readable without Omamove.** Each package has a `README.txt` with the commands to open it by
   hand.

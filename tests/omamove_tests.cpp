@@ -979,6 +979,61 @@ private slots:
         }
     }
 
+    void scannerFindsSoundServicesAndOmarchysOtherFolders() {
+        QTemporaryDir dir;
+        const QString home = QDir(dir.path()).canonicalPath() + "/home", defaults = dir.filePath("omarchy/config");
+        // Sound & Bluetooth: only what differs from Omarchy's.
+        QVERIFY(put(defaults, "wireplumber/wireplumber.conf.d/a2dp.conf", "same"));
+        QVERIFY(put(home, ".config/wireplumber/wireplumber.conf.d/a2dp.conf", "same"));
+        QVERIFY(put(home, ".config/wireplumber/wireplumber.conf.d/bluetooth-suspend-timeout.conf", "600"));
+        // Your services: your own units and the links that start them; a link to a package's unit stays out.
+        QVERIFY(put(home, ".config/systemd/user/notes.service", "ExecStart=" + home.toUtf8() + "/bin/notes"));
+        QVERIFY(QDir(home).mkpath(".config/systemd/user/default.target.wants"));
+        QVERIFY(QFile::link(home + "/.config/systemd/user/notes.service", home + "/.config/systemd/user/default.target.wants/notes.service"));
+        QVERIFY(QFile::link("/usr/lib/systemd/user/some.service", home + "/.config/systemd/user/default.target.wants/some.service"));
+        // A folder Omarchy ships settings for that no entry names: a row per changed file, without logs or sockets.
+        QVERIFY(put(defaults, "newtool/config.toml", "a"));
+        QVERIFY(put(home, ".config/newtool/config.toml", "b"));
+        QVERIFY(put(home, ".config/newtool/newtool.log"));
+        QVERIFY(put(defaults, "flags.conf", "same"));
+        QVERIFY(put(home, ".config/flags.conf", "same"));
+        // herdr and Obsidian: their settings, with Obsidian's sign-in a secret and the rest of both left out.
+        QVERIFY(put(defaults, "herdr/config.toml", "a"));
+        QVERIFY(put(home, ".config/herdr/config.toml", "b"));
+        QVERIFY(put(home, ".config/herdr/session.json"));
+        QVERIFY(put(defaults, "obsidian/user-flags.conf", "same"));
+        QVERIFY(put(home, ".config/obsidian/user-flags.conf", "same"));
+        QVERIFY(put(home, ".config/obsidian/obsidian.json"));
+        QVERIFY(put(home, ".config/obsidian/Cookies"));
+        QVERIFY(put(home, ".config/obsidian/obsidian-1.0.asar"));
+        QVERIFY(put(home, ".config/gtk-3.0/bookmarks", "file://" + home.toUtf8() + "/Projects"));
+
+        const QList<Scanner::Item> items = Scanner::scan(Scanner::loadCatalogue(), home, defaults);
+        const auto paths = [&](const QString &id) {
+            const auto *found = find(items, id);
+            QStringList out = found ? found->paths : QStringList{"<missing " + id + ">"};
+            out.sort();
+            return out;
+        };
+        QVERIFY(!find(items, "omarchy.sound:.config/wireplumber/wireplumber.conf.d/a2dp.conf"));
+        QVERIFY(find(items, "omarchy.sound:.config/wireplumber/wireplumber.conf.d/bluetooth-suspend-timeout.conf"));
+        QCOMPARE(paths("omarchy.services"), QStringList({".config/systemd/user/default.target.wants/notes.service",
+                                                         ".config/systemd/user/notes.service"}));
+        QVERIFY(find(items, "omarchy.other:.config/newtool/config.toml"));
+        QCOMPARE(find(items, "omarchy.other:.config/newtool/config.toml")->differs, 2);
+        for (const Scanner::Item &item : items) {
+            QVERIFY2(!item.id.startsWith("omarchy.other:") || item.id == "omarchy.other:.config/newtool/config.toml", qPrintable(item.id));
+            QVERIFY2(item.group != "other", qPrintable(item.id));
+        }
+        QCOMPARE(paths("apps.herdr-cliamp"), QStringList{".config/herdr/config.toml"});
+        QCOMPARE(paths("apps.obsidian"), QStringList{".config/obsidian/obsidian.json"});
+        QCOMPARE(paths("secret.obsidian"), QStringList{".config/obsidian/Cookies"});
+        QCOMPARE(paths("apps.bookmarks"), QStringList{".config/gtk-3.0/bookmarks"});
+        // Bookmarks are file:// addresses; a new username still finds them.
+        QCOMPARE(PathRewrite::rewrite("file:///home/alex/Projects Projects", "/home/alex", "/home/anna"),
+                 QByteArray("file:///home/anna/Projects Projects"));
+    }
+
     void pluginsAndThemesKnowWhereTheyCameFrom() {
         QTemporaryDir dir;
         const QString home = QDir(dir.path()).canonicalPath();

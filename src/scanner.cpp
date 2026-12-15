@@ -1,5 +1,7 @@
 #include "scanner.h"
 
+#include "pathsafety.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -164,6 +166,22 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
     QStringList wholes;  // paths the catalogue takes whole, with everything below
     QList<Item> items;
 
+    // The folders Omarchy ships settings for that no entry, and nothing the catalogue
+    // knows, names: an entry with omarchyFolders takes them, so a folder Omarchy adds
+    // later is offered without a new entry.
+    QStringList named = strings(catalogue.value("known"));
+    for (const QJsonValue &value : catalogue.value("entries").toArray())
+        for (const QString &glob : strings(value.toObject().value("include")))
+            named << fixedStart(glob);
+    QStringList unnamed;
+    for (const QString &name : QDir(omarchyConfig).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name)) {
+        const QString rel = QStringLiteral(".config/") + name;
+        if (std::none_of(named.begin(), named.end(), [&](const QString &n) {
+                return n == rel || n.startsWith(rel + '/') || rel.startsWith(n + '/');
+            }))
+            unnamed << rel;
+    }
+
     // Catalogue entries, in order: a file goes to the first entry that wants
     // it, which is why secrets come first in the catalogue.
     for (const QJsonValue &value : catalogue.value("entries").toArray()) {
@@ -178,7 +196,10 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
         item.hardware = entry.value("hardware").toBool();
         item.rewrite = entry.value("rewrite").toBool();
 
-        const QStringList includes = strings(entry.value("include"));
+        const QStringList includes = entry.value("omarchyFolders").toBool() ? unnamed : strings(entry.value("include"));
+        // A link out of the home folder is one a restore won't make, such as a service
+        // turned on that comes with a package.
+        const bool linksInHome = entry.value("linksInHome").toBool();
         const QList<QRegularExpression> wanted = regexes(includes);
         const QList<QRegularExpression> unwanted = regexes(strings(entry.value("exclude")));
         QStringList roots;
@@ -194,6 +215,11 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
         const auto take = [&](const QString &rel, qint64 size) {
             if (claimed.contains(rel) || !matchesAny(wanted, rel))
                 return;
+            if (linksInHome) {
+                const QFileInfo info(home + '/' + rel);
+                if (info.isSymLink() && !PathSafety::isBeneath(info.symLinkTarget(), home))
+                    return;
+            }
             claimed.insert(rel);
             item.paths << rel;
             item.size += size;

@@ -27,6 +27,8 @@
     { "id": "secret.pass", "group": "secrets", "label": "Password store (pass)", "travel": "secret", "include": [".password-store"] },
     { "id": "secret.tools", "group": "secrets", "label": "Cloud and tool credentials", "travel": "secret", "include": [".aws", ".kube/config", ".docker/config.json", ".netrc", ".npmrc", ".pypirc", ".config/rclone/rclone.conf", ".config/filezilla/recentservers.xml", ".config/filezilla/sitemanager.xml"] },
     { "id": "secret.omarchy-usage", "group": "secrets", "label": "Omarchy usage API keys", "travel": "secret", "include": [".config/omarchy/agents/*.json"] },
+    { "id": "secret.obsidian", "group": "secrets", "label": "Obsidian sign-in", "travel": "secret",
+      "include": [".config/obsidian/Cookies*", ".config/obsidian/Trust Tokens*", ".config/obsidian/Local Storage", ".config/obsidian/Local State"] },
 
     { "id": "agents.claude-code.token", "group": "agents", "app": "Claude Code", "label": "Sign-in and account", "travel": "secret", "include": [".claude/.credentials.json", ".claude.json"] },
     { "id": "agents.codex.token", "group": "agents", "app": "Codex", "label": "Sign-in token", "travel": "secret", "include": [".codex/auth.json"] },
@@ -52,6 +54,11 @@
       "include": [".config/hypr/looknfeel.lua", ".config/hypr/hyprsunset.conf"] },
     { "id": "omarchy.autostart", "group": "omarchy", "label": "Autostart", "travel": "copy", "defaults": true, "perFile": true,
       "include": [".config/hypr/autostart.lua", ".config/autostart"] },
+    { "id": "omarchy.sound", "group": "omarchy", "label": "Sound & Bluetooth", "travel": "copy", "defaults": true, "perFile": true, "rewrite": true,
+      "include": [".config/wireplumber", ".config/pipewire"] },
+    { "id": "omarchy.services", "group": "omarchy", "label": "Your services", "travel": "copy", "rewrite": true, "linksInHome": true,
+      "hint": "services you added, and which of them start when you log in",
+      "include": [".config/systemd/user"] },
     { "id": "omarchy.hyprland", "group": "omarchy", "label": "Other Hyprland settings", "travel": "copy", "defaults": true, "perFile": true, "rewrite": true,
       "include": [".config/hypr"] },
     { "id": "omarchy.shell", "group": "omarchy", "label": "Bar, menus, lock screen, branding", "travel": "copy", "defaults": true, "perFile": true, "rewrite": true,
@@ -66,6 +73,9 @@
     { "id": "omarchy.backgrounds", "group": "omarchy", "label": "Backgrounds & fonts", "travel": "copy",
       "hint": "wallpapers and fonts you added",
       "include": [".config/omarchy/backgrounds", ".local/share/fonts"] },
+    { "id": "omarchy.other", "group": "omarchy", "label": "Other Omarchy settings", "travel": "copy", "defaults": true, "perFile": true, "rewrite": true,
+      "comment": "Every folder Omarchy ships settings for that no other entry names, so a new one is offered as soon as Omarchy adds it.",
+      "omarchyFolders": true, "exclude": ["**/*.log", "**/*.sock", "**/*.pid"] },
 
     { "id": "apps.terminals", "group": "apps", "label": "Ghostty · Alacritty · Kitty · Foot", "travel": "copy", "defaults": true,
       "include": [".config/ghostty", ".config/alacritty", ".config/kitty", ".config/foot"] },
@@ -79,6 +89,13 @@
       "include": [".config/btop", ".config/lazygit", ".config/lazydocker", ".config/mpv", ".config/imv"] },
     { "id": "apps.gh", "group": "apps", "label": "GitHub CLI settings", "travel": "copy",
       "include": [".config/gh"] },
+    { "id": "apps.herdr-cliamp", "group": "apps", "label": "herdr · cliamp", "travel": "copy", "defaults": true,
+      "include": [".config/herdr/config.toml", ".config/cliamp/config.toml"] },
+    { "id": "apps.obsidian", "group": "apps", "label": "Obsidian", "travel": "copy", "defaults": true, "rewrite": true,
+      "hint": "your vault list and app settings; the vaults themselves are personal files",
+      "include": [".config/obsidian/*.json", ".config/obsidian/Preferences", ".config/obsidian/user-flags.conf"] },
+    { "id": "apps.bookmarks", "group": "apps", "label": "File manager bookmarks", "travel": "copy", "rewrite": true,
+      "include": [".config/gtk-3.0/bookmarks"] },
 
     { "id": "agents.claude-code.settings", "group": "agents", "app": "Claude Code", "label": "Settings, skills, memory", "travel": "copy", "rewrite": true,
       "include": [".claude/CLAUDE.md", ".claude/settings.json", ".claude/settings.local.json", ".claude/agents", ".claude/hooks", ".claude/skills", ".claude/plugins", ".claude/themes", ".claude/projects/*/memory"],
@@ -167,7 +184,8 @@
   "known": [
     ".config/omarchy/plugins", ".config/omarchy/themes", ".config/omarchy/icons",
     ".local/state/omarchy", ".config/omarchy", ".claude", ".codex", ".gemini", ".config/Claude",
-    ".config/BraveSoftware", ".config/chromium", ".config/google-chrome", ".config/zen", ".zen", ".mozilla"
+    ".config/BraveSoftware", ".config/chromium", ".config/google-chrome", ".config/zen", ".zen", ".mozilla",
+    ".config/herdr", ".config/cliamp", ".config/obsidian", ".config/systemd/user"
   ],
   "otherRoots": [".", ".config", ".local/share", ".var/app"],
   "otherExclude": [
@@ -181,7 +199,8 @@
     { "label": "Boot menu", "command": ["cat", "/etc/default/limine"] },
     { "label": "Snapshots", "command": ["ls", "/etc/snapper/configs"] },
     { "label": "Fingerprint", "command": ["fprintd-list", "{user}"] },
-    { "label": "Disk layout", "command": ["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS"] }
+    { "label": "Disk layout", "command": ["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS"] },
+    { "label": "System files changed in /etc (Omamove never copies these: set them up again by hand)", "command": ["sh", "-c", "pacman -Qii 2>/dev/null | sed -n 's#^.* \\(/etc/[^ ]*\\) \\[modified\\]$#changed  \\1#p' | grep -v -E '/etc/(passwd|group|shadow|gshadow|subuid|subgid|fstab|crypttab|resolv.conf|hostname|machine-id|pacman.d/mirrorlist)$' | sort; added=$(find /etc/modprobe.d /etc/modules-load.d /etc/sysctl.d /etc/udev/rules.d /etc/systemd/system /etc/systemd/*.conf.d /etc/bluetooth /etc/NetworkManager/conf.d /etc/X11/xorg.conf.d /etc/security/limits.d -type f 2>/dev/null); [ -z \"$added\" ] || pacman -Qo $added 2>&1 >/dev/null | sed -n 's#^error: No package owns #added    #p' | sort"] }
   ],
   "otherExcludeNames": ["node_modules", ".venv", "venv", "__pycache__", "target", "build", "dist", ".next", ".gradle", ".tox"]
 }

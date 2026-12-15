@@ -308,7 +308,7 @@ Item {
             Small {
                 Layout.fillWidth: true
                 color: win.dim
-                text: qsTr("Boot menu, snapshots, fingerprint and disk layout belong to this computer, so they aren't copied. They're written down in the package, to set up again by hand.")
+                text: qsTr("Boot menu, snapshots, fingerprint, disk layout and changes to system files in /etc belong to this computer, so they aren't copied. They're written down in the package, to set up again by hand.")
             }
             Small {
                 Layout.fillWidth: true
