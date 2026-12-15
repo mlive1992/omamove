@@ -26,8 +26,14 @@ jobs:
       - name: Install the package's dependencies
         # The package lives in omarchy-pkgs, so its PKGBUILD is the one list of what the app needs and CI reads it rather than keeping a copy.
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/${{ github.event.repository.name }}/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"
-          source "$RUNNER_TEMP/PKGBUILD"
+          if curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/${{ github.event.repository.name }}/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"; then
+            source "$RUNNER_TEMP/PKGBUILD"
+          else
+            # shortcut: the recipe isn't in omarchy-pkgs yet, so this copies its lists; delete this branch once it lands.
+            depends=(age hicolor-icon-theme libarchive qt6-base qt6-declarative qt6-svg qt6-wayland xdg-desktop-portal)
+            makedepends=(cmake gcc make pkgconf)
+            checkdepends=(zstd)
+          fi
           deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
           pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"
 
