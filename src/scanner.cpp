@@ -231,6 +231,8 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
             walked = root;
             walk(home, root, skip, take);
         }
+        // The disk lists a folder in any order; rows and files come in the same order everywhere.
+        item.paths.sort();
         // A file the same as Omarchy's ships with every install, so it isn't offered.
         if (entry.value("defaults").toBool() && !entry.value("perFile").toBool())
             item.paths.removeIf([&](const QString &rel) {
