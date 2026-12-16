@@ -6,6 +6,7 @@ import QtQuick.Controls.Material
 // something back, are red (the sketches).
 Button {
     id: button
+    HoverHandler { cursorShape: Qt.PointingHandCursor }
     property color tone: theme.colors.red
 
     flat: true

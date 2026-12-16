@@ -251,11 +251,13 @@ ApplicationWindow {
         // Escape keeps packing: the answer that loses nothing.
         footer: DialogButtonBox {
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 text: qsTr("Keep packing")
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
                 Material.roundedScale: theme.radius
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 text: qsTr("Stop and quit")
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
                 Material.roundedScale: theme.radius

@@ -171,6 +171,7 @@ Item {
                         id: hover
                         anchors.fill: parent
                         hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
                         // A preview the pointer opened goes once the pointer leaves its row, whichever
                         // row it moved to first.
                         onContainsMouseChanged: {
@@ -393,12 +394,14 @@ Item {
                         RowLayout {
                             Layout.fillWidth: true
                             Button {
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 text: backend.destination === "" ? qsTr("Choose a folder…") : qsTr("Change…")
                                 Material.roundedScale: theme.radius
                                 focusPolicy: Qt.NoFocus
                                 onClicked: backend.chooseDestination()
                             }
                             Button {
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 visible: backend.unfinishedHere
                                 flat: true
                                 text: qsTr("Start again")
@@ -467,8 +470,8 @@ Item {
                                     text: qsTr("I've saved this password somewhere safe")
                                     wrapMode: Text.Wrap
                                 }
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 TapHandler {
-                                    cursorShape: Qt.PointingHandCursor
                                     onTapped: backend.passwordSaved = !backend.passwordSaved
                                 }
                             }
@@ -506,6 +509,7 @@ Item {
 
         BottomBar {
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 text: qsTr("Back")
                 Material.roundedScale: theme.radius
                 focusPolicy: Qt.NoFocus
@@ -520,6 +524,7 @@ Item {
             }
             Button {
                 id: packButton
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "packButton"
                 text: qsTr("Pack %1").arg(win.formatSize(packModel.selectedSize))
                 enabled: backend.packBlocker === ""

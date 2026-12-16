@@ -229,6 +229,7 @@ Item {
                 onClicked: backend.stop()
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 visible: !page.running
                 text: backend.page === "packed" ? qsTr("Pack again") : qsTr("Back to the list")
                 Material.roundedScale: theme.radius
@@ -241,6 +242,7 @@ Item {
                 color: win.dim
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 visible: !page.running
                 text: qsTr("Quit")
                 Material.roundedScale: theme.radius

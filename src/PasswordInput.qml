@@ -14,6 +14,7 @@ TextField {
 
     ToolButton {
         id: eye
+        HoverHandler { cursorShape: Qt.PointingHandCursor }
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         focusPolicy: Qt.NoFocus

@@ -60,6 +60,7 @@ Item {
             Item { Layout.fillHeight: true }
             Button {
                 id: button
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 text: way.action
                 enabled: way.enabled
                 highlighted: way.main

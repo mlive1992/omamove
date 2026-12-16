@@ -467,6 +467,7 @@ Item {
                             text: qsTr("%Ln binary files mention it and are copied unchanged.", "", (restore.preview.notRewritten || []).length)
                         }
                         Button {
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
                             flat: true
                             text: rewrite.open ? qsTr("Hide the files (F)") : qsTr("Show the files (F)")
                             Material.roundedScale: theme.radius
@@ -546,6 +547,10 @@ Item {
                                                 anchors.fill: parent
                                                 visible: row.tools
                                                 open: !!page.opened[row.modelData.id]
+                                            }
+                                            HoverHandler {
+                                                enabled: row.tools
+                                                cursorShape: Qt.PointingHandCursor
                                             }
                                             TapHandler {
                                                 enabled: row.tools
@@ -735,6 +740,7 @@ Item {
                     // What Omarchy's commands print, hidden until asked for.
                     Button {
                         id: detailsButton
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
                         objectName: "detailsButton"
                         visible: page.runsCommands && restore.log !== ""
                         flat: true
@@ -956,6 +962,7 @@ Item {
         BottomBar {
             // The way back or aside, on the left.
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 visible: restore.needsPassword
                 enabled: !restore.unlocking
                 text: qsTr("Choose another package")
@@ -966,6 +973,7 @@ Item {
                 }
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 // When the check didn't pass, the main button closes already.
                 visible: !restore.needsPassword && page.step === 0 && !restore.running && !(page.finished && !page.ok)
                 text: qsTr("Close this package")
@@ -973,6 +981,7 @@ Item {
                 onClicked: restore.close()
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "skipButton"
                 visible: page.canSkip
                 text: qsTr("Skip the rest of this step (S)")
@@ -980,6 +989,7 @@ Item {
                 onClicked: restore.skipRest()
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "restoreAnywayButton"
                 visible: page.step === 0 && page.finished && !page.ok && page.outcome.inUse === true && !restore.running
                 text: qsTr("Restore anyway (G)")
@@ -987,12 +997,14 @@ Item {
                 onClicked: restore.restoreAnyway()
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 visible: page.step === 1 && page.finished && !page.ok && !restore.running
                 text: qsTr("Go on without a snapshot (G)")
                 Material.roundedScale: theme.radius
                 onClicked: restore.skipSnapshot()
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "revertButton"
                 visible: page.step === 4 && page.finished && (page.outcome.failed || []).length > 0 && !restore.running
                 text: qsTr("Take these settings back (T)")
@@ -1000,6 +1012,7 @@ Item {
                 onClicked: restore.revertSettings()
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "reportButton"
                 visible: page.step === 7 && !restore.needsPassword
                 text: qsTr("Open full report (O)")
@@ -1011,6 +1024,7 @@ Item {
             // The way on, on the right: what Enter does.
             Button {
                 id: primaryButton
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "primaryButton"
                 highlighted: true
                 visible: !restore.undone.running
@@ -1064,11 +1078,13 @@ Item {
         // Escape keeps everything: the answer that loses nothing.
         footer: DialogButtonBox {
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 text: qsTr("Keep everything")
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
                 Material.roundedScale: theme.radius
             }
             Button {
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 text: qsTr("Undo restore")
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
                 Material.roundedScale: theme.radius

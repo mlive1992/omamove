@@ -2554,6 +2554,27 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
+        // A button shows the pointing hand, so it reads as clickable; a disabled one doesn't.
+        QQuickItem *pointed = nullptr;
+        QList<QQuickItem *> walk{window->contentItem()};
+        while (!walk.isEmpty() && !pointed) {
+            QQuickItem *item = walk.takeFirst();
+            if (!item->isVisible())
+                continue;
+            if (item->inherits("QQuickAbstractButton") && item->isEnabled() && item->width() > 0)
+                pointed = item;
+            walk += item->childItems();
+        }
+        QVERIFY(pointed);
+        const QPoint middle = pointed->mapToScene(QPointF(pointed->width() / 2, pointed->height() / 2)).toPoint();
+        QTest::mouseMove(window, middle);
+        QTRY_COMPARE(window->cursor().shape(), Qt::PointingHandCursor);
+        pointed->setEnabled(false);
+        QTest::mouseMove(window, middle + QPoint(1, 0));
+        QTRY_COMPARE(window->cursor().shape(), Qt::ArrowCursor);
+        pointed->setEnabled(true);
+        QTest::mouseMove(window, QPoint(1, 1));
+
         // Controls inherit the Omarchy font (the monospace family) at the
         // shell's text size.
         const QFont font = window->property("font").value<QFont>();
