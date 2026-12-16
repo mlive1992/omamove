@@ -18,6 +18,8 @@ class Theme : public QObject {
     Q_PROPERTY(QColor accentForeground READ accentForeground NOTIFY changed)
     Q_PROPERTY(QColor background READ background NOTIFY changed)
     Q_PROPERTY(QColor foreground READ foreground NOTIFY changed)
+    // Quiet text: the foreground faded toward the background, as far as it still reads on it.
+    Q_PROPERTY(QColor dim READ dim NOTIFY changed)
     Q_PROPERTY(QVariantMap colors READ colors NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
@@ -34,6 +36,7 @@ public:
     QColor accentForeground() const;
     QColor background() const { return color("background"); }
     QColor foreground() const { return color("foreground"); }
+    QColor dim() const;
     QVariantMap colors() const;
     bool light() const { return m_light; }
     int radius() const { return m_radius; }

@@ -10,6 +10,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoopLocker>
@@ -253,6 +254,7 @@ void Backend::pack()
     m_skipped.clear();
     m_error.clear();
     m_packagePath = options.folder;
+    m_packageSize = 0;
     *m_cancel = false;
     emit progressChanged();
     emit resultChanged();
@@ -297,8 +299,12 @@ void Backend::pack()
             m_error = result.error;
             if (result.status == PackageWriter::Result::Done) {
                 m_done = m_total;
+                for (const QFileInfo &file : QDir(m_packagePath).entryInfoList(QDir::Files))
+                    m_packageSize += file.size();
                 wipe(m_password);  // the package's key is locked with it; nothing needs it now
                 wipe(m_passwordAgain);
+                m_passwordSaved = false;
+                emit packBlockerChanged();  // the fields empty too, so packing again asks for one
             }
             emit progressChanged();
             emit resultChanged();
@@ -309,6 +315,11 @@ void Backend::pack()
             setPage(page);
         }, Qt::QueuedConnection);
     });
+}
+
+void Backend::openPackageFolder()
+{
+    QDesktopServices::openUrl(QUrl::fromLocalFile(m_packagePath));
 }
 
 void Backend::stop()

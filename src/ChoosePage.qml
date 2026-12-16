@@ -106,6 +106,9 @@ Item {
                 clip: true
                 model: packModel
                 focus: backend.page === "choose"
+                activeFocusOnTab: true
+                // Little room, as with large text in a small window: names and sizes stay, counts go.
+                readonly property bool tight: width < win.textSize * 36
                 keyNavigationEnabled: false
                 // Rows move under a still pointer while scrolling, so a preview it opened goes.
                 onContentYChanged: if (!page.previewByKey && page.previewRow >= 0) page.showPreview(-1, false)
@@ -145,6 +148,9 @@ Item {
                     required property int total
 
                     readonly property bool group: kind === "group"
+                    readonly property bool chosen: list.currentIndex === index && list.activeFocus
+                    // Quiet text goes to full strength on the selection's own color.
+                    readonly property color quiet: chosen ? theme.foreground : win.dim
                     // A row scrolled out of the list takes its preview with it.
                     Component.onDestruction: if (!page.previewByKey && page.previewRow === row.index) page.showPreview(-1, false)
                     width: ListView.view.width
@@ -162,7 +168,7 @@ Item {
                         anchors.fill: parent
                         anchors.topMargin: row.group && row.index > 0 ? win.textSize * 0.5 : 0
                         radius: Math.min(4, theme.radius)
-                        color: list.currentIndex === row.index && list.activeFocus ? theme.colors.selection
+                        color: row.chosen ? theme.colors.selection
                              : hover.containsMouse ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g, theme.colors.selection.b, 0.5)
                              : "transparent"
                     }
@@ -226,7 +232,8 @@ Item {
                             }
                         }
                         Label {
-                            Layout.preferredWidth: implicitWidth
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: Math.ceil(implicitWidth)
                             Layout.minimumWidth: Math.min(implicitWidth, win.textSize * 8)
                             text: row.label
                             elide: Text.ElideRight
@@ -240,31 +247,39 @@ Item {
                             Layout.maximumWidth: implicitWidth
                             text: row.detail
                             elide: Text.ElideRight
-                            color: win.dim
+                            color: row.quiet
                             font.pixelSize: win.smallSize
                         }
                         Repeater {
                             // A closed group sums up its items' tags; open, each item shows its own.
-                            model: row.kind === "item" || !row.expanded ? row.tags : []
+                            model: row.kind === "item" || !row.expanded && !list.tight ? row.tags : []
                             delegate: TagPill {
                                 required property var modelData
+                                // Tags shorten before the sizes do.
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: implicitWidth
+                                Layout.minimumWidth: Math.min(implicitWidth, win.textSize * 4)
                                 kind: modelData.kind
                                 count: modelData.count
                             }
                         }
                         Item { Layout.fillWidth: true }
                         Label {
-                            visible: row.kind !== "item"
-                            Layout.preferredWidth: win.textSize * 8
+                            objectName: "rowCount"
+                            visible: row.kind !== "item" && !list.tight
+                            Layout.preferredWidth: Math.max(implicitWidth, win.textSize * 6)
+                            Layout.minimumWidth: Layout.preferredWidth
                             horizontalAlignment: Text.AlignRight
                             text: qsTr("%1 of %2").arg(row.selected).arg(row.total)
-                            color: win.dim
+                            color: row.quiet
                         }
                         Label {
-                            Layout.preferredWidth: win.textSize * 7
+                            objectName: "rowSize"
+                            Layout.preferredWidth: win.textSize * 6
+                            Layout.minimumWidth: Layout.preferredWidth
                             horizontalAlignment: Text.AlignRight
                             text: row.size > 0 ? win.formatSize(row.size) : "–"
-                            color: row.kind === "item" ? win.dim : theme.foreground
+                            color: row.kind === "item" ? row.quiet : theme.foreground
                         }
                     }
                 }
@@ -305,27 +320,28 @@ Item {
                 }
             }
             }
-            // What can't travel isn't a choice, so it's a line under the list, not a row in it.
-            Small {
-                Layout.fillWidth: true
-                color: win.dim
-                text: qsTr("Boot menu, snapshots, fingerprint, disk layout and changes to system files in /etc belong to this computer, so they aren't copied. They're written down in the package, to set up again by hand.")
-            }
-            Small {
-                Layout.fillWidth: true
-                color: win.dim
-                text: qsTr("Apps, tools and themes travel as lists. On the new computer you tick each one to install, and what's already there is left as it is.")
-            }
             }
 
             ScrollView {
                 id: side
-                Layout.preferredWidth: Math.max(300, win.textSize * 25)
+                // Large text leaves the list its share of a narrow window.
+                Layout.preferredWidth: Math.min(Math.max(300, win.textSize * 25), win.width * 0.38)
                 Layout.fillHeight: true
                 contentWidth: availableWidth
                 clip: true
+                focusPolicy: Qt.NoFocus
+                // Tab can reach something below the fold, which then scrolls into view.
+                Connections {
+                    target: win
+                    function onActiveFocusItemChanged() {
+                        for (let up = win.activeFocusItem; up; up = up.parent)
+                            if (up === sideColumn)
+                                win.scrollTo(win.activeFocusItem, side.contentItem)
+                    }
+                }
 
                 ColumnLayout {
+                    id: sideColumn
                     width: side.availableWidth
                     spacing: win.gap * 0.6
 
@@ -393,20 +409,14 @@ Item {
                         }
                         RowLayout {
                             Layout.fillWidth: true
-                            Button {
-                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            ActionButton {
                                 text: backend.destination === "" ? qsTr("Choose a folder…") : qsTr("Change…")
-                                Material.roundedScale: theme.radius
-                                focusPolicy: Qt.NoFocus
                                 onClicked: backend.chooseDestination()
                             }
-                            Button {
-                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            ActionButton {
                                 visible: backend.unfinishedHere
                                 flat: true
                                 text: qsTr("Start again")
-                                Material.roundedScale: theme.radius
-                                focusPolicy: Qt.NoFocus
                                 onClicked: backend.discardUnfinished()
                             }
                         }
@@ -427,20 +437,37 @@ Item {
                             color: win.dim
                             text: "  " + qsTr("Turn this on, or tick any locked item, to include the %Ln locked items: sign-ins, saved logins, keys and tokens.", "", packModel.lockedCount)
                         }
+                        Small {
+                            visible: packModel.encrypted && packModel.lockedCount > 0
+                            color: win.dim
+                            text: qsTr("%Ln locked items can now be ticked in the list: sign-ins, saved logins, keys and tokens.", "", packModel.lockedCount)
+                        }
                         ColumnLayout {
                             visible: packModel.encrypted
                             Layout.fillWidth: true
                             spacing: win.textSize * 0.5
 
                             PasswordInput {
+                                id: passwordField
                                 objectName: "password"
                                 placeholderText: qsTr("Password")
                                 onTextEdited: backend.password = text
                             }
                             PasswordInput {
+                                id: passwordAgainField
                                 objectName: "passwordAgain"
                                 placeholderText: qsTr("Type it again")
                                 onTextEdited: backend.passwordAgain = text
+                            }
+                            // The app forgets the password once a package is done; the fields follow.
+                            Connections {
+                                target: backend
+                                function onPackBlockerChanged() {
+                                    if (backend.password === "")
+                                        passwordField.clear()
+                                    if (backend.passwordAgain === "")
+                                        passwordAgainField.clear()
+                                }
                             }
                             Small {
                                 visible: backend.password !== "" && backend.passwordAgain !== ""
@@ -453,8 +480,12 @@ Item {
                             }
                             // A tick like the list's, at the same gap as the lines above.
                             RowLayout {
+                                id: saved
+                                objectName: "passwordSaved"
                                 Layout.fillWidth: true
                                 spacing: win.textSize * 0.6
+                                activeFocusOnTab: true
+                                Keys.onSpacePressed: backend.passwordSaved = !backend.passwordSaved
                                 Accessible.role: Accessible.CheckBox
                                 Accessible.name: savedLabel.text
                                 Accessible.checkable: true
@@ -463,6 +494,7 @@ Item {
                                 TickBox {
                                     Layout.alignment: Qt.AlignTop
                                     check: backend.passwordSaved ? 2 : 0
+                                    focused: saved.activeFocus
                                 }
                                 Label {
                                     id: savedLabel
@@ -478,7 +510,9 @@ Item {
                         }
                     }
 
+                    // Only the tags this list has.
                     SidePanel {
+                        visible: packModel.tagKinds.length > 0
                         heading: qsTr("Tags")
 
                         Repeater {
@@ -486,9 +520,8 @@ Item {
                                 { kind: "hardware", meaning: qsTr("may not suit the new computer") },
                                 { kind: "reinstall", meaning: qsTr("listed, then installed again") },
                                 { kind: "handmade", meaning: qsTr("packed as files") },
-                                { kind: "large", meaning: qsTr("1 GB or more") },
-                                { kind: "locked", meaning: qsTr("needs encryption") }
-                            ]
+                                { kind: "large", meaning: qsTr("1 GB or more") }
+                            ].filter(tag => packModel.tagKinds.includes(tag.kind))
                             delegate: RowLayout {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -501,6 +534,19 @@ Item {
                             }
                         }
                     }
+
+                    SidePanel {
+                        heading: qsTr("Good to know")
+
+                        Small {
+                            color: win.dim
+                            text: qsTr("Apps, tools and themes travel as lists. On the new computer you tick each one to install, and what's already there is left as it is.")
+                        }
+                        Small {
+                            color: win.dim
+                            text: qsTr("Boot menu, snapshots, fingerprint, disk layout and changes to system files in /etc belong to this computer, so they aren't copied. They're written down in the package, to set up again by hand.")
+                        }
+                    }
                 }
             }
         }
@@ -508,11 +554,8 @@ Item {
     }
 
         BottomBar {
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 text: qsTr("Back")
-                Material.roundedScale: theme.radius
-                focusPolicy: Qt.NoFocus
                 onClicked: backend.backToStart()
             }
             Label {
@@ -522,25 +565,13 @@ Item {
                 text: backend.packBlocker
                 wrapMode: Text.Wrap
             }
-            Button {
+            ActionButton {
                 id: packButton
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "packButton"
                 text: qsTr("Pack %1").arg(win.formatSize(packModel.selectedSize))
                 enabled: backend.packBlocker === ""
-                highlighted: true
-                Material.roundedScale: theme.radius
-                focusPolicy: Qt.NoFocus
+                main: true
                 onClicked: backend.pack()
-                // A highlighted button colors its caption by Material's own
-                // rule, not Material.foreground, so it can't read on every accent.
-                contentItem: Label {
-                    text: packButton.text
-                    font: packButton.font
-                    color: packButton.enabled ? theme.accentForeground : win.dim
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
             }
         }
     }

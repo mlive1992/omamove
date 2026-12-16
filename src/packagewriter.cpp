@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QRandomGenerator>
 #include <QSaveFile>
+#include <QSet>
 #include <QStorageInfo>
 
 #include <archive.h>
@@ -660,6 +661,19 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
                 members.append(member);
         }
     }
+    // The permissions of the folders on the way to each member, but for the usual 755: a restore
+    // makes ~/.ssh and the like as private as they were.
+    QJsonObject folders;
+    QSet<QString> seen;
+    for (const QJsonValue &member : std::as_const(members)) {
+        QString folder = QFileInfo(member.toObject().value("path").toString()).path();
+        for (; folder != QLatin1String(".") && !seen.contains(folder); folder = QFileInfo(folder).path()) {
+            seen.insert(folder);
+            const Stat st = lstatOf(options.home + '/' + folder);
+            if (st.ok && !st.link && st.mode != 0755)
+                folders.insert(folder, st.mode);
+        }
+    }
     QJsonObject manifest;
     for (auto it = options.header.begin(); it != options.header.end(); ++it)
         manifest.insert(it.key(), it.value());
@@ -667,6 +681,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     manifest.insert("parts", state.parts);
     manifest.insert("items", state.items);
     manifest.insert("members", members);
+    manifest.insert("folders", folders);
     manifest.insert("skipped", QJsonArray::fromStringList(state.skipped));
     manifest.insert("changed", QJsonArray::fromStringList(state.changed));
 

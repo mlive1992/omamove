@@ -17,6 +17,8 @@ Rectangle {
     Label {
         id: label
         anchors.centerIn: parent
+        width: Math.min(implicitWidth, pill.width - win.textSize * 0.6)
+        elide: Text.ElideRight
         text: pill.count > 0 ? qsTr("%1 %2").arg(pill.count).arg(win.tagName(pill.kind)) : win.tagName(pill.kind)
         color: win.tagColor(pill.kind)
         font.pixelSize: win.smallSize

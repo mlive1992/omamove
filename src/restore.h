@@ -18,6 +18,8 @@ struct Skip {
     QString path;    // inside the home folder
     QString reason;  // translated
 };
+// The reason for a file that was already here; every other reason means it was left out.
+QString keptReason();
 
 // What moving to another home path changes, shown before anything is written.
 struct Preview {

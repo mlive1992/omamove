@@ -270,6 +270,11 @@ Preview preview(const PackageReader::Package &package, const QStringList &items,
     return preview;
 }
 
+QString keptReason()
+{
+    return tr("Something was already there, so it was kept.");
+}
+
 Result restore(const PackageReader::Package &package, const Options &options)
 {
     Result result;
@@ -359,6 +364,7 @@ Result restore(const PackageReader::Package &package, const Options &options)
         open.reset();
     };
 
+    const QJsonValue folders = package.manifest.value("folders");
     QSet<QString> skippedPaths;
     qint64 done = 0;
     QString error;
@@ -404,13 +410,24 @@ Result restore(const PackageReader::Package &package, const Options &options)
             const QString parent = QFileInfo(rel).path();
             if (parent != QLatin1String(".")) {
                 QString cursor;
-                for (const QString &part : parent.split('/')) {
-                    cursor = cursor.isEmpty() ? part : cursor + '/' + part;
-                    if (!exists(home + '/' + cursor))
-                        journal.add({{"dir", cursor}});
+                QList<QPair<QString, int>> made;  // the new folders, with the permissions they had
+                const QStringList parts = parent.split('/');
+                for (qsizetype i = 0; i < parts.size(); ++i) {
+                    cursor = cursor.isEmpty() ? parts[i] : cursor + '/' + parts[i];
+                    if (exists(home + '/' + cursor))
+                        continue;
+                    journal.add({{"dir", cursor}});
+                    // Recorded under its old name, which has as many parts. A package from before
+                    // they were recorded gets private folders for its secrets.
+                    const int mode = folders.isUndefined() ? (item.secret ? 0700 : 0)
+                        : folders[member.value("path").toString().section('/', 0, i)].toInt();
+                    if (mode != 0)
+                        made << qMakePair(home + '/' + cursor, (mode & 0777) | 0700);
                 }
                 if (!PathSafety::createSafeParents(home, parent, &folderError))
                     return skip(tr("A folder on its way is a link or a file."));
+                for (const auto &folder : std::as_const(made))
+                    ::chmod(encoded(folder.first).constData(), mode_t(folder.second));
             }
 
             // What's already there: Omarchy's own defaults make way; anything else stays (§5.3).
@@ -422,7 +439,7 @@ Result restore(const PackageReader::Package &package, const Options &options)
                 && checksum(target) == member.value("sha256").toString().toLatin1())
                 return next();  // already the same
             if (there && !isDefault(rel, options))
-                return skip(tr("Something was already there, so it was kept."));
+                return skip(keptReason());
 
             const QString link = member.value("target").toString();
             if (member.contains("target")) {

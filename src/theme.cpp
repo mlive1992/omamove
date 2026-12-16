@@ -42,6 +42,11 @@ double luminance(const QColor &c) {
     return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
 }
 
+double contrast(const QColor &a, const QColor &b) {
+    const double x = luminance(a), y = luminance(b);
+    return (std::max(x, y) + .05) / (std::min(x, y) + .05);
+}
+
 } // namespace
 
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &hyprlandEvents,
@@ -211,6 +216,18 @@ QVariantMap Theme::colors() const {
 // Black or white, whichever reads on the accent (WCAG relative luminance).
 QColor Theme::accentForeground() const {
     return luminance(accent()) > .179 ? QColor("black") : QColor("white");
+}
+
+// At least 4.5:1 (WCAG AA) on the page and, in a light theme, on the darker shade its bars have.
+QColor Theme::dim() const {
+    const QColor fg = foreground(), bg = background(), shade = m_light ? bg.darker(105) : bg;
+    for (int share = 62; share < 100; share += 2) {
+        const auto mix = [share](int f, int b) { return (f * share + b * (100 - share)) / 100; };
+        const QColor color(mix(fg.red(), bg.red()), mix(fg.green(), bg.green()), mix(fg.blue(), bg.blue()));
+        if (contrast(color, bg) >= 4.5 && contrast(color, shade) >= 4.5)
+            return color;
+    }
+    return fg;
 }
 
 void Theme::reload() {

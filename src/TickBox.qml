@@ -7,6 +7,7 @@ Rectangle {
     id: box
     property int check: 0
     property bool locked: false
+    property bool focused: false  // the keyboard is on it
 
     implicitWidth: win.textSize * 1.4
     implicitHeight: win.textSize * 1.4
@@ -15,6 +16,15 @@ Rectangle {
     border.color: locked ? theme.colors.red : check > 0 ? theme.accent : win.dim
     border.width: locked || check > 0 ? 1 : 1.5
 
+    Rectangle {
+        visible: box.focused
+        anchors.fill: parent
+        anchors.margins: -4
+        radius: parent.radius
+        color: "transparent"
+        border.color: theme.foreground
+        border.width: 2
+    }
     Label {
         anchors.centerIn: parent
         // The Nerd Font lock in the Omarchy font.

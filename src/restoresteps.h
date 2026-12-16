@@ -107,6 +107,8 @@ public:
     void skipSnapshot();
     // Goes on from a Check that found this computer in use, at the user's word.
     void restoreAnyway();
+    // Opens Apps or Plugins & themes again when something didn't arrive: run() then tries only that.
+    void reopen();
     // Takes back the Settings step, when its settings made errors (listed in its outcome's failed).
     Restore::UndoResult revertSettings();
     // Takes back every file the restore wrote, newest step first, and ends the session.

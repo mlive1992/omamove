@@ -390,6 +390,9 @@ void RestoreSteps::run()
                 o.error = tr("The snapshot command couldn't be started.");
             else if (code != 0)
                 o.error = tr("The snapshot couldn't be made, so app installs can't be rolled back.");
+            // The command's own last words say why.
+            if (const QStringList said = log().split('\n', Qt::SkipEmptyParts); code > 0 && !said.isEmpty())
+                o.notes << tr("The snapshot command said: %1").arg(said.last().trimmed());
             finishStep(o);
         });
         break;
@@ -484,6 +487,8 @@ void RestoreSteps::next()
     // while it's held any program of this user could ask the helper for it.
     if (m_step > Apps)
         m_askpass.forget();
+    QFile::remove(logFile());  // what the last step printed isn't this one's
+    emit logChanged();
     if (m_step == Finish)
         m_outcomes.insert(Finish, Outcome{true, true, {}, {}, {}, {}, false, {}, 0});
     save();
@@ -497,6 +502,14 @@ void RestoreSteps::skipSnapshot()
     o.ok = true;
     o.notes << tr("No snapshot was made, so app installs can't be rolled back.");
     next();
+}
+
+void RestoreSteps::reopen()
+{
+    if (m_running || (m_step != Apps && m_step != PluginsThemes) || m_outcomes.value(m_step).missingIds.isEmpty())
+        return;
+    m_outcomes.remove(m_step);
+    save();
 }
 
 void RestoreSteps::restoreAnyway()

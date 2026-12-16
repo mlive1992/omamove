@@ -27,7 +27,7 @@ ApplicationWindow {
     readonly property int headingSize: Math.round(textSize * 1.25)
     readonly property int smallSize: Math.max(10, Math.round(textSize * 0.9))
     readonly property int gap: Math.round(textSize * 1.5)
-    readonly property color dim: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.62)
+    readonly property color dim: theme.dim
     readonly property color rule: theme.colors.selection
     // The strip, the bars and the step list sit a shade off the page, as in the sketches.
     readonly property color chrome: theme.light ? Qt.darker(theme.background, 1.05) : Qt.darker(theme.background, 1.3)
@@ -51,8 +51,27 @@ ApplicationWindow {
         : backend.page === "failed" ? qsTr("Failed")
         : machine
     readonly property bool typing: activeFocusItem instanceof TextInput
+    // Tab has reached a button, so Enter and Space are its own.
+    readonly property bool onButton: (activeFocusItem as AbstractButton)?.visualFocus ?? false
+    // A screen that goes takes its keyboard focus along, or keys would still land in its fields.
+    readonly property bool strayFocus: activeFocusItem !== null && !activeFocusItem.visible
+    onStrayFocusChanged: Qt.callLater(() => { if (win.strayFocus) win.contentItem.forceActiveFocus() })
     // Esc closes the Choose page's file preview first, before it goes back.
     property bool previewing: false
+
+    // The page's color with some of the text's in it, for buttons that aren't the main one.
+    function tint(share) {
+        return Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, share))
+    }
+
+    // Scrolls a Flickable just enough to show one of its items whole.
+    function scrollTo(item, flick) {
+        const top = item.mapToItem(flick.contentItem, 0, 0).y
+        if (top < flick.contentY)
+            flick.contentY = Math.max(0, top)
+        else if (top + item.height > flick.contentY + flick.height)
+            flick.contentY = top + item.height - flick.height
+    }
 
     function formatSize(bytes) {
         return Qt.locale().formattedDataSize(bytes, bytes >= 1e9 ? 1 : 0, Locale.DataSizeSIFormat)
@@ -91,7 +110,7 @@ ApplicationWindow {
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.quit() }
     Shortcut {
         sequences: ["P", "Space"]
-        enabled: backend.page === "start" && !restore.active && !win.typing
+        enabled: backend.page === "start" && !restore.active && !win.typing && !win.onButton
         onActivated: backend.scan()
     }
     Shortcut {
@@ -108,7 +127,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequences: ["Ctrl+Return", "Ctrl+Enter"]
-        enabled: backend.page === "choose"
+        enabled: backend.page === "choose" && !restore.active
         onActivated: backend.pack()
     }
     Shortcut {
@@ -176,6 +195,52 @@ ApplicationWindow {
     Popup {
         id: help
         objectName: "help"
+        // Only what works on the screen it's opened from.
+        readonly property var keys: {
+            const list = [{ keys: "↑ ↓", action: qsTr("Move through the list") },
+                          { keys: "Space", action: qsTr("Tick or untick the selected line") }]
+            const groups = { keys: "← →", action: qsTr("Close or open a group") }
+            const details = { keys: "D", action: qsTr("Show or hide the details") }
+            const back = { keys: "Esc", action: qsTr("Go back") }
+            let keys = []
+            if (restore.active) {
+                const step = restore.step
+                if (restore.needsPassword)
+                    keys = [{ keys: "Enter", action: qsTr("Open the package") }, back]
+                else if (step === 0)
+                    keys = [{ keys: "Enter", action: qsTr("Go on to the snapshot") },
+                            { keys: "G", action: qsTr("Restore onto a computer in use") },
+                            { keys: "F", action: qsTr("Show or hide the rewritten files") }, back]
+                else if (step === 1)
+                    keys = [{ keys: "Enter", action: qsTr("Take the snapshot, then go on") },
+                            { keys: "G", action: qsTr("Go on without a snapshot") }, details]
+                else if (step === 7)
+                    keys = [{ keys: "Enter", action: qsTr("Log out to finish") },
+                            { keys: "U", action: qsTr("Undo the restore") },
+                            { keys: "O", action: qsTr("Open the full report") }]
+                else
+                    keys = [{ keys: "Enter", action: qsTr("Run this step, then go on") }].concat(list)
+                        .concat(step <= 3 ? [groups, { keys: "R", action: qsTr("Try what's missing again") }, details] : [])
+                        .concat(step === 4 ? [{ keys: "T", action: qsTr("Take these settings back") }] : [])
+                        .concat([{ keys: "S", action: qsTr("Skip the rest while it runs") }])
+            } else if (backend.page === "choose") {
+                keys = list.concat([groups,
+                    { keys: "V", action: qsTr("Look inside the selected settings row") },
+                    { keys: "S", action: qsTr("Choose where to save the package") },
+                    { keys: "E", action: qsTr("Turn encryption on or off") },
+                    { keys: "Ctrl+Enter", action: qsTr("Pack") }, back])
+            } else if (backend.page === "packed") {
+                keys = [{ keys: "O", action: qsTr("Open the package's folder") }, back]
+            } else if (backend.page === "stopped" || backend.page === "failed") {
+                keys = [back]
+            } else if (backend.page !== "packing") {
+                keys = [{ keys: "P", action: qsTr("Pack this computer") },
+                        { keys: "R", action: qsTr("Restore from a package") }]
+            }
+            return keys.concat([{ keys: "Tab", action: qsTr("Move to the next button or field") },
+                                { keys: "?", action: qsTr("Show or hide the shortcuts") },
+                                { keys: "Q", action: qsTr("Quit") }])
+        }
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
@@ -192,23 +257,7 @@ ApplicationWindow {
             spacing: 8
 
             Repeater {
-                model: [
-                    { keys: "P", action: qsTr("Pack this computer") },
-                    { keys: "R", action: qsTr("Restore from a package") },
-                    { keys: "↑ ↓", action: qsTr("Move through the list") },
-                    { keys: "Space", action: qsTr("Tick or untick the selected line") },
-                    { keys: "← →", action: qsTr("Close or open a group") },
-                    { keys: "V", action: qsTr("Look inside the selected settings row") },
-                    { keys: "S", action: qsTr("Choose where to save the package") },
-                    { keys: "E", action: qsTr("Turn encryption on or off") },
-                    { keys: "Ctrl+Enter", action: qsTr("Pack") },
-                    { keys: "Enter", action: qsTr("Run the restore step, or go on to the next") },
-                    { keys: "G  T  U  F", action: qsTr("Go on without a snapshot, take settings back, undo, show the files") },
-                    { keys: "S  O  D", action: qsTr("Skip the rest of a step, open the full report, show the details") },
-                    { keys: "Esc", action: qsTr("Go back") },
-                    { keys: "?", action: qsTr("Show or hide the shortcuts") },
-                    { keys: "Q", action: qsTr("Quit") }
-                ]
+                model: help.keys
                 delegate: RowLayout {
                     required property var modelData
                     spacing: win.gap
@@ -225,44 +274,13 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    Question {
         id: quitQuestion
         objectName: "quitQuestion"
-        anchors.centerIn: Overlay.overlay
-        modal: true
         title: qsTr("Stop packing and quit?")
-        contentWidth: win.textSize * 30
-        Material.roundedScale: theme.radius
-        // Material's own overlay lightens a dark window; dim it instead.
-        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
-        // Drawn like the shortcuts popup, in the theme's colors.
-        background: Rectangle {
-            color: theme.background
-            border.color: win.rule
-            radius: theme.radius
-        }
-
-        Label {
-            width: win.textSize * 30
-            wrapMode: Text.Wrap
-            text: qsTr("Pack again to the same folder today to carry on from the last checked part.")
-        }
-
-        // Escape keeps packing: the answer that loses nothing.
-        footer: DialogButtonBox {
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                text: qsTr("Keep packing")
-                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-                Material.roundedScale: theme.radius
-            }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                text: qsTr("Stop and quit")
-                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
-                Material.roundedScale: theme.radius
-            }
-        }
+        text: qsTr("Pack again to the same folder today to carry on from the last checked part.")
+        keep: qsTr("Keep packing")
+        act: qsTr("Stop and quit")
         onAccepted: {
             backend.stop()
             Qt.quit()

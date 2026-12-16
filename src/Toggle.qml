@@ -11,6 +11,8 @@ Item {
 
     implicitWidth: row.implicitWidth
     implicitHeight: row.implicitHeight
+    activeFocusOnTab: true
+    Keys.onSpacePressed: toggle.toggled()
     Accessible.role: Accessible.CheckBox
     Accessible.name: text
     Accessible.checkable: true
@@ -39,6 +41,16 @@ Item {
                 x: toggle.checked ? track.width - width - 3 : 3
                 color: toggle.checked ? theme.accentForeground : win.dim
                 Behavior on x { NumberAnimation { duration: 120 } }
+            }
+            // The keyboard is on it.
+            Rectangle {
+                visible: toggle.activeFocus
+                anchors.fill: parent
+                anchors.margins: -4
+                radius: height / 2
+                color: "transparent"
+                border.color: theme.foreground
+                border.width: 2
             }
         }
         Label {

@@ -44,6 +44,7 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList skipped READ skipped NOTIFY resultChanged)
     Q_PROPERTY(QString error READ error NOTIFY resultChanged)
     Q_PROPERTY(QString packagePath READ packagePath NOTIFY resultChanged)
+    Q_PROPERTY(qint64 packageSize READ packageSize NOTIFY resultChanged)  // on the drive, once packed
 
 public:
     explicit Backend(FilePicker *picker, const QString &home = {}, const QString &omarchyPath = {},
@@ -70,6 +71,7 @@ public:
     QStringList skipped() const { return m_skipped; }
     QString error() const { return m_error; }
     QString packagePath() const { return m_packagePath; }
+    qint64 packageSize() const { return m_packageSize; }
 
     // The package's file name stem: this computer's name and today's date.
     QString packageName() const;
@@ -83,6 +85,7 @@ public:
     Q_INVOKABLE void pack();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void backToStart();
+    Q_INVOKABLE void openPackageFolder();
 
 signals:
     void pageChanged();
@@ -113,6 +116,7 @@ private:
     int m_partsVerified = 0;
     QStringList m_skipped;
     QString m_error, m_packagePath;
+    qint64 m_packageSize = 0;
     QList<QThread *> m_threads;
     std::shared_ptr<std::atomic<bool>> m_cancel = std::make_shared<std::atomic<bool>>(false);
 };

@@ -9,8 +9,9 @@ import QtQuick.Layouts
 Item {
     id: page
 
-    readonly property int step: restore.step
-    readonly property var outcome: restore.outcomes.length > step ? restore.outcomes[step] : ({})
+    // While a package waits for its password, the steps still hold the one before it: nothing of that shows.
+    readonly property int step: restore.needsPassword ? 0 : restore.step
+    readonly property var outcome: !restore.needsPassword && restore.outcomes.length > step ? restore.outcomes[step] : ({})
     readonly property bool finished: outcome.finished === true
     readonly property bool ok: outcome.ok === true
     readonly property var facts: restore.packageFacts
@@ -20,7 +21,7 @@ Item {
     property int currentRow: 0
     // Command-line tools rows the user opened, by id; their tools show below them.
     property var opened: ({})
-    readonly property var shownRows: restore.checklist.filter(r => !r.parent || page.opened[r.parent])
+    readonly property var shownRows: restore.needsPassword ? [] : restore.checklist.filter(r => !r.parent || page.opened[r.parent])
     // Rows that open to show others: a source's tools, and what's on this computer already.
     readonly property bool hasTools: restore.checklist.some(r => r.group === true)
     // The list scrolls to keep the keyboard's row in view.
@@ -28,13 +29,8 @@ Item {
     function showCurrentRow() {
         const row = rows.itemAt(page.currentRow)
         const flick = scroll.contentItem as Flickable
-        if (!row || !flick)
-            return
-        const top = row.mapToItem(flick.contentItem, 0, 0).y
-        if (top < flick.contentY)
-            flick.contentY = top
-        else if (top + row.height > flick.contentY + flick.height)
-            flick.contentY = top + row.height - flick.height
+        if (row && flick)
+            win.scrollTo(row, flick)
     }
     function setOpened(id, on) {
         const next = Object.assign({}, page.opened)
@@ -62,14 +58,14 @@ Item {
 
     // What Enter does: the main button in the bar.
     function primary() {
-        if (restore.needsSudo && !restore.running) {
-            if (sudoPassword.text !== "")
-                restore.giveSudoPassword(sudoPassword.text)
-            return
-        }
         if (restore.needsPassword) {
             if (password.text !== "")
                 restore.unlock(password.text)
+            return
+        }
+        if (restore.needsSudo && !restore.running) {
+            if (sudoPassword.text !== "")
+                restore.giveSudoPassword(sudoPassword.text)
             return
         }
         if (restore.running || restore.undone.running)
@@ -78,7 +74,7 @@ Item {
             if (restore.undone.putBack !== undefined)
                 restore.close()
             else
-                restore.logOut()
+                logOutQuestion.open()
         } else if (!finished) {
             restore.run()
         } else if (ok) {
@@ -92,7 +88,7 @@ Item {
 
     Shortcut {
         sequences: ["Return", "Enter"]
-        enabled: restore.active && !undoQuestion.opened
+        enabled: restore.active && !undoQuestion.opened && !logOutQuestion.opened && !win.onButton
         onActivated: page.primary()
     }
     // The buttons beside the main one, each on its own key.
@@ -101,6 +97,11 @@ Item {
         enabled: restore.active && !win.typing && page.step <= 1 && page.finished && !page.ok
                  && (page.step === 1 || page.outcome.inUse === true)
         onActivated: page.step === 0 ? restore.restoreAnyway() : restore.skipSnapshot()
+    }
+    Shortcut {
+        sequence: "R"
+        enabled: restore.active && !win.typing && retryButton.visible
+        onActivated: restore.retryMissing()
     }
     Shortcut {
         sequence: "T"
@@ -134,7 +135,7 @@ Item {
     }
     Shortcut {
         sequence: "Space"
-        enabled: restore.active && !win.typing && rows.count > 0 && !page.finished && !restore.running
+        enabled: restore.active && !win.typing && !win.onButton && rows.count > 0 && !page.finished && !restore.running
         onActivated: {
             const row = page.shownRows[page.currentRow]
             restore.setTicked(row.id, !row.ticked)
@@ -341,7 +342,7 @@ Item {
                                 anchors.rightMargin: win.textSize * 0.6
                                 anchors.verticalCenter: parent.verticalCenter
                                 elide: Text.ElideRight
-                                text: (railStep.warn ? "! " : railStep.past ? "✓ " : railStep.current ? "▸ " : railStep.locked ? "🔒 " : "· ")
+                                text: (railStep.warn ? "! " : railStep.past ? "✓ " : railStep.current ? "▸ " : railStep.locked ? " " : "· ")
                                       + (railStep.index + 1).toLocaleString(Qt.locale(), 'f', 0) + " " + railStep.modelData
                                 color: railStep.current ? theme.accentForeground
                                      : railStep.warn ? theme.colors.yellow
@@ -466,11 +467,9 @@ Item {
                             color: theme.colors.yellow
                             text: qsTr("%Ln binary files mention it and are copied unchanged.", "", (restore.preview.notRewritten || []).length)
                         }
-                        Button {
-                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        ActionButton {
                             flat: true
                             text: rewrite.open ? qsTr("Hide the files (F)") : qsTr("Show the files (F)")
-                            Material.roundedScale: theme.radius
                             onClicked: rewrite.open = !rewrite.open
                         }
                         Lines {
@@ -516,6 +515,9 @@ Item {
                                     readonly property bool tools: row.modelData.group === true
                                     // What's here already has nothing to tick; its row only opens and closes.
                                     readonly property bool here: row.modelData.here === true
+                                    readonly property bool chosen: index === page.currentRow && editable
+                                    // Quiet text goes to full strength on the selection's own color.
+                                    readonly property color quiet: chosen ? theme.foreground : win.dim
                                     Layout.fillWidth: true
                                     implicitHeight: line.implicitHeight + win.textSize * 1.1
                                     Accessible.role: Accessible.CheckBox
@@ -524,7 +526,7 @@ Item {
                                     Accessible.checkable: editable && !here
                                     Accessible.checked: row.modelData.ticked === true
                                     Accessible.onToggleAction: restore.setTicked(row.modelData.id, !row.modelData.ticked)
-                                    color: index === page.currentRow && editable ? theme.colors.selection : "transparent"
+                                    color: chosen ? theme.colors.selection : "transparent"
 
                                     Rectangle {
                                         visible: row.index > 0
@@ -561,39 +563,59 @@ Item {
                                             check: row.modelData.ticked ? 2 : row.modelData.partial ? 1 : 0
                                             opacity: row.here ? 0 : row.editable ? 1 : 0.6
                                         }
-                                        Label {
+                                        // Its name, then what it is, such as an app's source or a plugin's
+                                        // address; one above the other where there's little room.
+                                        GridLayout {
+                                            id: naming
                                             Layout.fillWidth: true
-                                            text: row.modelData.label
-                                            font.weight: row.modelData.parent ? Font.Normal : Font.DemiBold
-                                            wrapMode: Text.Wrap
+                                            columns: line.width < win.textSize * 38 ? 1 : 2
+                                            columnSpacing: win.textSize * 0.8
+                                            rowSpacing: 2
+                                            Label {
+                                                Layout.fillWidth: naming.columns === 1
+                                                Layout.preferredWidth: naming.columns === 1 ? -1 : Math.min(implicitWidth, line.width * 0.42)
+                                                text: row.modelData.label
+                                                font.weight: row.modelData.parent ? Font.Normal : Font.DemiBold
+                                                wrapMode: Text.Wrap
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: naming.columns === 2 || text !== ""
+                                                text: row.modelData.detail
+                                                color: row.quiet
+                                                wrapMode: Text.Wrap
+                                            }
                                         }
                                         TagPill {
                                             visible: row.modelData.hardware === true
                                             kind: "hardware"
                                         }
                                         Label {
-                                            // Once the step is over, each ticked row says whether it arrived.
-                                            // A tools row missed when one of its tools did.
-                                            readonly property bool missed: page.finished && (page.outcome.missingIds || []).some(
-                                                id => id === row.modelData.id || restore.checklist.some(r => r.id === id && r.parent === row.modelData.id))
+                                            objectName: "rowStatus"
+                                            // Once the step is over, each ticked row says whether it arrived;
+                                            // a tools row says how many of its tools didn't.
+                                            readonly property var mine: !row.tools ? [row.modelData]
+                                                : restore.checklist.filter(r => r.parent === row.modelData.id && r.ticked)
+                                            readonly property int missing: !page.finished ? 0
+                                                : mine.filter(r => (page.outcome.missingIds || []).includes(r.id)).length
+                                            readonly property bool missed: missing > 0
                                             readonly property bool arrived: page.finished && row.modelData.ticked === true && !missed
-                                            Layout.maximumWidth: line.width * 0.5
                                             horizontalAlignment: Text.AlignRight
-                                            text: row.here ? (row.tools ? row.modelData.detail : qsTr("already here"))
+                                            text: row.here ? (row.tools ? "" : qsTr("already here"))
+                                                : row.editable ? (row.modelData.size > 0 ? win.formatSize(row.modelData.size) : "")
                                                 : !row.modelData.ticked && !row.modelData.partial ? qsTr("not ticked")
+                                                : missed && missing < mine.length ? "! " + qsTr("%1 of %2 not added").arg(missing).arg(mine.length)
                                                 : missed ? "! " + qsTr("not added")
                                                 : arrived && /^(app|tools):/.test(row.modelData.id) ? "✓ " + qsTr("installed")
-                                                : arrived && /^(webapp|theme|plugin):/.test(row.modelData.id) ? "✓ " + qsTr("added")
+                                                : arrived && /^(webapp:|theme:|plugin:|handmade\.)/.test(row.modelData.id) ? "✓ " + qsTr("added")
                                                 : page.finished ? "✓ " + qsTr("done")
                                                 : rows.byItem ? (restore.doneItems.includes(row.modelData.id) ? "✓ " + qsTr("done")
                                                                  : row.modelData.id === rows.working ? qsTr("under way")
                                                                  : qsTr("waiting"))
-                                                : restore.running ? qsTr("under way")
-                                                : row.modelData.detail
+                                                : qsTr("under way")
                                             color: missed ? theme.colors.yellow
                                                  : text.startsWith("✓") && row.modelData.ticked ? theme.colors.green
-                                                 : win.dim
-                                            wrapMode: Text.Wrap
+                                                 : row.quiet
                                         }
                                     }
                                     MouseArea {
@@ -737,15 +759,21 @@ Item {
                         }
                     }
 
+                    Label {
+                        objectName: "snapshotDone"
+                        Layout.fillWidth: true
+                        visible: page.step === 1 && page.finished && page.ok
+                        text: "✓ " + qsTr("The snapshot is taken. Pick it in the boot menu if you ever need to roll the app installs back.")
+                        color: theme.colors.green
+                        wrapMode: Text.Wrap
+                    }
                     // What Omarchy's commands print, hidden until asked for.
-                    Button {
+                    ActionButton {
                         id: detailsButton
-                        HoverHandler { cursorShape: Qt.PointingHandCursor }
                         objectName: "detailsButton"
                         visible: page.runsCommands && restore.log !== ""
                         flat: true
                         text: page.details ? qsTr("Hide details (D)") : qsTr("Show details (D)")
-                        Material.roundedScale: theme.radius
                         onClicked: page.details = !page.details
                     }
                     ScrollView {
@@ -800,7 +828,7 @@ Item {
                     }
                     Lines {
                         shown: page.finished && page.step < 7
-                        heading: qsTr("Already here, so kept as they are:")
+                        heading: qsTr("Not copied, and why:")
                         items: page.outcome.skipped || []
                         markColor: win.dim
                     }
@@ -818,7 +846,7 @@ Item {
                                 required property int modelData
                                 readonly property var o: restore.outcomes[modelData] || ({})
                                 // Apps and plugins are counted by the ticked rows that arrived.
-                                readonly property string prefix: modelData === 2 ? "app:|webapp:" : modelData === 3 ? "theme:|plugin:" : ""
+                                readonly property string prefix: modelData === 2 ? "app:|webapp:" : modelData === 3 ? "theme:|plugin:|handmade." : ""
                                 readonly property int arrived: prefix === "" ? 0
                                     : restore.items.filter(id => prefix.split("|").some(p => id.startsWith(p))
                                                                  && !(o.missingIds || []).includes(id)).length
@@ -835,11 +863,10 @@ Item {
                                     : prefix !== "" && trouble ? qsTr("%1; %2").arg(counted).arg(qsTr("%Ln things couldn't be done", "", o.failed.length))
                                     : prefix !== "" ? counted
                                     : trouble ? qsTr("%Ln things couldn't be done", "", o.failed.length)
-                                    : o.written > 0 && (o.skipped || []).length > 0
-                                    ? qsTr("%1 files written; %2 already here were kept")
-                                          .arg(o.written.toLocaleString(Qt.locale(), 'f', 0))
-                                          .arg(o.skipped.length.toLocaleString(Qt.locale(), 'f', 0))
-                                    : o.written > 0 ? qsTr("%Ln files written", "", o.written)
+                                    : o.written > 0
+                                    ? [qsTr("%Ln files written", "", o.written),
+                                       o.kept > 0 ? qsTr("%Ln already here and kept", "", o.kept) : "",
+                                       o.skipped.length > o.kept ? qsTr("%Ln left out", "", o.skipped.length - o.kept) : ""].filter(s => s).join("; ")
                                     : (o.notes || []).length > 0 ? o.notes[o.notes.length - 1]
                                     : qsTr("nothing to restore")
                             }
@@ -895,7 +922,7 @@ Item {
 
                     Label {
                         Layout.fillWidth: true
-                        visible: page.step > 0 && page.step < 7
+                        visible: page.step > 0 && page.step < 7 && !page.finished
                         wrapMode: Text.Wrap
                         color: win.dim
                         text: qsTr("If the app closes or the computer restarts, the restore carries on at this step.")
@@ -919,7 +946,7 @@ Item {
 
                     Label {
                         Layout.fillWidth: true
-                        text: "🔒 " + qsTr("This package is encrypted")
+                        text: " " + qsTr("This package is encrypted")
                         font.pixelSize: win.titleSize
                         font.weight: Font.DemiBold
                         wrapMode: Text.Wrap
@@ -961,72 +988,64 @@ Item {
 
         BottomBar {
             // The way back or aside, on the left.
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 visible: restore.needsPassword
                 enabled: !restore.unlocking
                 text: qsTr("Choose another package")
-                Material.roundedScale: theme.radius
                 onClicked: {
                     restore.close()
                     restore.open()
                 }
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 // When the check didn't pass, the main button closes already.
                 visible: !restore.needsPassword && page.step === 0 && !restore.running && !(page.finished && !page.ok)
                 text: qsTr("Close this package")
-                Material.roundedScale: theme.radius
                 onClicked: restore.close()
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 objectName: "skipButton"
                 visible: page.canSkip
                 text: qsTr("Skip the rest of this step (S)")
-                Material.roundedScale: theme.radius
                 onClicked: restore.skipRest()
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 objectName: "restoreAnywayButton"
                 visible: page.step === 0 && page.finished && !page.ok && page.outcome.inUse === true && !restore.running
                 text: qsTr("Restore anyway (G)")
-                Material.roundedScale: theme.radius
                 onClicked: restore.restoreAnyway()
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 visible: page.step === 1 && page.finished && !page.ok && !restore.running
                 text: qsTr("Go on without a snapshot (G)")
-                Material.roundedScale: theme.radius
                 onClicked: restore.skipSnapshot()
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
+                id: retryButton
+                objectName: "retryButton"
+                visible: (page.step === 2 || page.step === 3) && page.finished && (page.outcome.missingIds || []).length > 0 && !restore.running
+                text: qsTr("Try what's missing again (R)")
+                onClicked: restore.retryMissing()
+            }
+            ActionButton {
                 objectName: "revertButton"
                 visible: page.step === 4 && page.finished && (page.outcome.failed || []).length > 0 && !restore.running
                 text: qsTr("Take these settings back (T)")
-                Material.roundedScale: theme.radius
                 onClicked: restore.revertSettings()
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 objectName: "reportButton"
                 visible: page.step === 7 && !restore.needsPassword
                 text: qsTr("Open full report (O)")
-                Material.roundedScale: theme.radius
                 onClicked: restore.openReport()
             }
             Item { Layout.fillWidth: true }
 
             // The way on, on the right: what Enter does.
-            Button {
+            ActionButton {
                 id: primaryButton
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
                 objectName: "primaryButton"
-                highlighted: true
+                main: true
                 visible: !restore.undone.running
                 enabled: restore.needsPassword ? password.text !== "" && !restore.unlocking
                        : !restore.running && !(restore.needsSudo && (sudoPassword.text === "" || restore.sudoChecking))
@@ -1038,58 +1057,29 @@ Item {
                     : page.ok ? (page.step === 0 ? qsTr("Continue to safety snapshot") : qsTr("Next: %1").arg(page.titles[page.step + 1]))
                     : page.step === 0 ? qsTr("Close this package")
                     : qsTr("Try again")
-                Material.roundedScale: theme.radius
                 onClicked: page.primary()
-                // Material picks its own caption color on a highlighted button; this one reads on any accent.
-                contentItem: Label {
-                    text: primaryButton.text
-                    font: primaryButton.font
-                    color: primaryButton.enabled ? theme.accentForeground : win.dim
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
             }
         }
     }
 
-    Dialog {
+    Question {
         id: undoQuestion
         objectName: "undoQuestion"
-        anchors.centerIn: Overlay.overlay
-        modal: true
         title: qsTr("Undo the restore?")
-        contentWidth: win.textSize * 32
-        Material.roundedScale: theme.radius
-        // Material's own overlay lightens a dark window; dim it instead.
-        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.5) }
-        // Drawn like the shortcuts popup, in the theme's colors.
-        background: Rectangle {
-            color: theme.background
-            border.color: win.rule
-            radius: theme.radius
-        }
-
-        Label {
-            width: win.textSize * 32
-            wrapMode: Text.Wrap
-            text: qsTr("Everything the restore added to your home folder is removed, and the default files it replaced are put back. Files you've changed since are left as they are.")
-        }
-
-        // Escape keeps everything: the answer that loses nothing.
-        footer: DialogButtonBox {
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                text: qsTr("Keep everything")
-                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-                Material.roundedScale: theme.radius
-            }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                text: qsTr("Undo restore")
-                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
-                Material.roundedScale: theme.radius
-            }
-        }
+        text: qsTr("Everything the restore added to your home folder is removed, and the default files it replaced are put back. Files you've changed since are left as they are.")
+        keep: qsTr("Keep everything")
+        act: qsTr("Undo restore")
         onAccepted: restore.undo()
+    }
+
+    Question {
+        id: logOutQuestion
+        objectName: "logOutQuestion"
+        title: qsTr("Log out now?")
+        text: qsTr("Logging out closes every open app, so save your work first. Your restored setup is complete once you log in again.")
+        keep: qsTr("Not yet")
+        act: qsTr("Log out")
+        tone: theme.accent
+        onAccepted: restore.logOut()
     }
 }

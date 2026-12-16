@@ -66,7 +66,7 @@ public:
     QVariantList checklist() const;
     QVariantMap preview() const;
     QVariantMap undone() const { return m_undone; }
-    bool needsSudo() const { return m_steps.needsPassword(); }
+    bool needsSudo() const { return !needsPassword() && m_steps.needsPassword(); }
     bool sudoChecking() const { return m_sudoChecking; }
     QString sudoError() const { return m_sudoError; }
     QString log() const { return m_steps.log(); }
@@ -85,6 +85,7 @@ public:
     Q_INVOKABLE void next();
     Q_INVOKABLE void skipSnapshot();
     Q_INVOKABLE void restoreAnyway();
+    Q_INVOKABLE void retryMissing();               // what the Apps or Plugins & themes step couldn't add
     Q_INVOKABLE void revertSettings();
     Q_INVOKABLE void setTicked(const QString &id, bool ticked);
     Q_INVOKABLE void undo();
@@ -101,6 +102,7 @@ signals:
 private:
     void begin(const QString &path, const QByteArray &identity);
     void runIfNothingToChoose();
+    qint64 sizeOf(int item) const;                 // what the package holds for its item, in bytes
 
     QPointer<FilePicker> m_picker;
     QString m_state;
@@ -108,6 +110,7 @@ private:
     bool m_active = false;
     QString m_openError;
     QVariantMap m_undone;
+    mutable QHash<int, qint64> m_sizes;            // by item, added up once for each package
     QString m_lockedIndex;  // waiting for its password
     bool m_resuming = false, m_unlocking = false;
     QString m_passwordError;

@@ -153,10 +153,10 @@ QString RestoreFlow::writeReport() const
             lines << QStringLiteral("  ") + tr("%Ln files written", nullptr, o.written);
         list(tr("Worth knowing:"), o.notes);
         list(tr("Couldn't be done:"), o.failed);
-        QStringList kept;
+        QStringList skipped;
         for (const Restore::Skip &skip : o.skipped)
-            kept << skip.path + QStringLiteral(": ") + skip.reason;
-        list(tr("Already here, so kept as they are:"), kept);
+            skipped << skip.path + QStringLiteral(": ") + skip.reason;
+        list(tr("Not copied, and why:"), skipped);
         lines << QString();
     }
     const QString path = m_state + QStringLiteral("/report.txt");
@@ -202,6 +202,7 @@ void RestoreFlow::begin(const QString &path, const QByteArray &identity)
 {
     m_present.clear();
     m_presentStep = -1;
+    m_sizes.clear();
     QString error;
     if (!m_steps.start(path, {}, &error, identity)) {
         m_active = false;
@@ -219,8 +220,10 @@ void RestoreFlow::begin(const QString &path, const QByteArray &identity)
         const QJsonObject item = value.toObject();
         const bool signIn = item.value("travel").toString() == QLatin1String("secret")
                             && item.value("group").toString() != QLatin1String("secrets");
-        if (!item.value("hardware").toBool() && !signIn)
-            items << item.value("id").toString();
+        // A plugin made by hand runs code in the shell like one from git, so it waits for the tick too.
+        const QString id = item.value("id").toString();
+        if (!item.value("hardware").toBool() && !signIn && !id.startsWith(QLatin1String("handmade.plugins.")))
+            items << id;
     }
     for (const RestoreSteps::Choice &choice : RestoreSteps::installChoices(package))
         if (!choice.id.startsWith(QLatin1String("tools:")))
@@ -238,6 +241,7 @@ void RestoreFlow::begin(const QString &path, const QByteArray &identity)
 void RestoreFlow::resume()
 {
     m_present.clear();
+    m_sizes.clear();
     m_presentStep = -1;
     if (m_active)
         return;
@@ -282,6 +286,7 @@ void RestoreFlow::unlock(const QString &password)
             const QString index = m_lockedIndex;
             m_lockedIndex.clear();
             if (m_resuming) {
+                m_sizes.clear();
                 m_steps.resume(identity);
                 m_undone.clear();
                 emit changed();
@@ -296,8 +301,11 @@ void RestoreFlow::unlock(const QString &password)
     thread->start();
 }
 
+// While a package waits for its password, the steps still hold the one before it: they stay put.
 void RestoreFlow::run()
 {
+    if (needsPassword())
+        return;
     m_done = m_total = 0;
     m_doneItems.clear();
     emit progressChanged();
@@ -326,13 +334,29 @@ void RestoreFlow::giveSudoPassword(const QString &password)
 
 void RestoreFlow::next()
 {
+    if (needsPassword())
+        return;
     m_steps.next();
     emit changed();
     runIfNothingToChoose();
 }
 
+void RestoreFlow::retryMissing()
+{
+    if (needsPassword())
+        return;
+    m_steps.reopen();
+    // After a restart the sudo password is asked first; the window's button then runs the step.
+    if (needsSudo())
+        emit changed();
+    else
+        run();
+}
+
 void RestoreFlow::restoreAnyway()
 {
+    if (needsPassword())
+        return;
     m_steps.restoreAnyway();
     emit changed();
     runIfNothingToChoose();
@@ -340,6 +364,8 @@ void RestoreFlow::restoreAnyway()
 
 void RestoreFlow::skipSnapshot()
 {
+    if (needsPassword())
+        return;
     m_steps.skipSnapshot();
     emit changed();
     runIfNothingToChoose();
@@ -478,12 +504,23 @@ QVariantList RestoreFlow::outcomes() const
     for (int step = RestoreSteps::Check; step <= RestoreSteps::Finish; ++step) {
         const RestoreSteps::Outcome o = m_steps.outcome(RestoreSteps::Step(step));
         QStringList skipped;
-        for (const Restore::Skip &skip : o.skipped)
+        int kept = 0;
+        for (const Restore::Skip &skip : o.skipped) {
             skipped << skip.path + QStringLiteral(": ") + skip.reason;
+            kept += skip.reason == Restore::keptReason();
+        }
         list << QVariantMap{{"finished", o.finished}, {"ok", o.ok}, {"error", o.error}, {"notes", o.notes},
-                            {"failed", o.failed}, {"missingIds", o.missingIds}, {"inUse", o.inUse}, {"skipped", skipped}, {"written", o.written}};
+                            {"failed", o.failed}, {"missingIds", o.missingIds}, {"inUse", o.inUse}, {"skipped", skipped}, {"kept", kept}, {"written", o.written}};
     }
     return list;
+}
+
+qint64 RestoreFlow::sizeOf(int item) const
+{
+    if (m_sizes.isEmpty())
+        for (const QJsonValue &member : m_steps.package().manifest.value("members").toArray())
+            m_sizes[member.toObject().value("item").toInt()] += member.toObject().value("size").toInteger();
+    return m_sizes.value(item);
 }
 
 QVariantList RestoreFlow::checklist() const
@@ -510,7 +547,7 @@ QVariantList RestoreFlow::checklist() const
                         here << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()}, {"detail", QString()}, {"hardware", false}, {"here", true}, {"parent", hereId}};
                     else
                         rows << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()},
-                                            {"detail", plugin.value("url").toString()}, {"hardware", false},
+                                            {"detail", tr("plugin from %1").arg(plugin.value("url").toString())}, {"hardware", false},
                                             {"ticked", ticked.contains(id)}};
                 }
             }
@@ -548,25 +585,28 @@ QVariantList RestoreFlow::checklist() const
                             {"detail", tr("%Ln already here", nullptr, int(here.size()))},
                             {"group", true}, {"here", true}, {"hardware", false}}
              << here;
-    for (const QJsonValue &value : package.manifest.value("items").toArray()) {
-        const QJsonObject item = value.toObject();
+    const QJsonArray items = package.manifest.value("items").toArray();
+    for (int i = 0; i < items.size(); ++i) {
+        const QJsonObject item = items[i].toObject();
         const QString id = item.value("id").toString();
         // The web apps' icons travel with the web apps' list, which already has a row.
         if (stepOf(item) != step || id == QLatin1String("reinstall.webapps"))
             continue;
         const QString app = item.value("app").toString(), label = QCoreApplication::translate("Omamove", item.value("label").toString().toUtf8().constData());
         // One of Omarchy's files says how much the user changed in it.
-        QString detail = app.isEmpty() ? QString() : label;
+        QString detail = !app.isEmpty() ? label
+            : id.startsWith(QLatin1String("handmade.plugins.")) ? tr("plugin made by hand")
+            : id.startsWith(QLatin1String("handmade.themes.")) ? tr("theme made by hand") : QString();
         if (const int differs = item.value("differs").toInt(-1); differs >= 0) {
             QString hint = differs > 0 ? tr("%Ln lines changed", nullptr, differs) : tr("added by you");
-            for (const QJsonValue &other : package.manifest.value("items").toArray())
+            for (const QJsonValue &other : items)
                 if (other.toObject().value("needs").toArray().contains(QJsonValue(id)))
                     hint = tr("%1, %2").arg(hint, tr("needed by %1").arg(other.toObject().value("label").toString()));
             detail = detail.isEmpty() ? hint : tr("%1, %2").arg(detail, hint);
         }
         rows << QVariantMap{{"id", id}, {"label", app.isEmpty() ? (label.isEmpty() ? id : label) : app},
                             {"detail", detail}, {"hardware", item.value("hardware").toBool()},
-                            {"ticked", ticked.contains(id)}};
+                            {"size", step == RestoreSteps::Personal ? sizeOf(i) : 0}, {"ticked", ticked.contains(id)}};
     }
     return rows;
 }

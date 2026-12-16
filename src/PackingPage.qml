@@ -20,6 +20,12 @@ Item {
         function onProgressChanged() { page.now = Date.now() }
     }
 
+    Shortcut {
+        sequence: "O"
+        enabled: backend.page === "packed" && !restore.active && !win.typing
+        onActivated: backend.openPackageFolder()
+    }
+
     // Time left from the speed so far, once there's enough of it to go on.
     readonly property int minutesLeft: {
         const elapsed = (now - startedAt) / 1000
@@ -120,7 +126,7 @@ Item {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
                         color: backend.page === "failed" ? theme.colors.red : theme.foreground
-                        text: backend.page === "packed" ? qsTr("Everything was written and read back. Take the folder below to the new computer.")
+                        text: backend.page === "packed" ? qsTr("%1 written, and every part read back and checked.").arg(win.formatSize(backend.packageSize))
                             : backend.page === "stopped" ? qsTr("Pack again to the same folder today to carry on from the last checked part.")
                             : backend.page === "failed" ? backend.error
                             : backend.working !== "" ? qsTr("Copying %1").arg(backend.working)
@@ -182,12 +188,46 @@ Item {
                     }
                 }
 
-                Label {
+                // Where it is, and what to do with it on the other computer.
+                ColumnLayout {
+                    objectName: "nextSteps"
                     Layout.fillWidth: true
                     visible: backend.packagePath !== "" && backend.page === "packed"
-                    text: backend.packagePath
-                    elide: Text.ElideMiddle
-                    font.weight: Font.DemiBold
+                    spacing: win.textSize * 0.6
+                    Label {
+                        Layout.fillWidth: true
+                        text: backend.packagePath
+                        elide: Text.ElideMiddle
+                        font.weight: Font.DemiBold
+                    }
+                    Label {
+                        Layout.topMargin: win.textSize * 0.6
+                        text: qsTr("On the new computer")
+                        font.pixelSize: win.headingSize
+                        font.weight: Font.DemiBold
+                    }
+                    Repeater {
+                        model: [qsTr("Connect this drive, or copy the whole folder over."),
+                                qsTr("Install Omamove and choose “Restore from a package”."),
+                                qsTr("Open the .omamove file in the folder.")]
+                               .concat(packModel.encrypted ? [qsTr("Type the package's password.")] : [])
+                        delegate: RowLayout {
+                            required property string modelData
+                            required property int index
+                            Layout.fillWidth: true
+                            spacing: win.textSize * 0.6
+                            Label {
+                                Layout.alignment: Qt.AlignTop
+                                text: Number(index + 1).toLocaleString(Qt.locale(), 'f', 0)
+                                color: theme.accent
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: modelData
+                                wrapMode: Text.Wrap
+                            }
+                        }
+                    }
                 }
 
                 // What couldn't come along, in a box of its own.
@@ -228,11 +268,9 @@ Item {
                 text: qsTr("Stop")
                 onClicked: backend.stop()
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
                 visible: !page.running
                 text: backend.page === "packed" ? qsTr("Pack again") : qsTr("Back to the list")
-                Material.roundedScale: theme.radius
                 onClicked: backend.backToStart()
             }
             Item { Layout.fillWidth: true }
@@ -241,11 +279,16 @@ Item {
                 text: qsTr("Nothing on this computer is being changed")
                 color: win.dim
             }
-            Button {
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+            ActionButton {
+                objectName: "openFolderButton"
+                visible: backend.page === "packed"
+                main: true
+                text: qsTr("Open folder (O)")
+                onClicked: backend.openPackageFolder()
+            }
+            ActionButton {
                 visible: !page.running
                 text: qsTr("Quit")
-                Material.roundedScale: theme.radius
                 onClicked: Qt.quit()
             }
         }

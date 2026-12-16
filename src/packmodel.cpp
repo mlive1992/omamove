@@ -448,6 +448,15 @@ int PackModel::lockedCount() const
     return int(std::count_if(m_entries.begin(), m_entries.end(), [](const Entry &entry) { return entry.secret; }));
 }
 
+QStringList PackModel::tagKinds() const
+{
+    QStringList kinds;
+    for (const Entry &entry : m_entries)
+        kinds << entry.tags;
+    kinds.removeDuplicates();
+    return kinds;
+}
+
 void PackModel::setEncrypted(bool encrypted)
 {
     if (encrypted == m_encrypted)

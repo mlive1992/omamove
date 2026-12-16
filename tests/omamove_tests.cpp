@@ -154,6 +154,7 @@ QString packOldHome(const QString &dir, QStringList *ids) {
     QString dashed = old;
     dashed.replace('/', '-');
     put(old, ".claude/projects/" + dashed + "-Projects-site/s.jsonl", ("{\"cwd\":\"" + old + "/Projects/site\"}\n").toUtf8());
+    ::chmod(qPrintable(old + "/.claude/projects/" + dashed + "-Projects-site"), 0700);
     items[1].paths << ".config/app/keep.conf" << ".config/app/icon.bin" << ".config/app/current";
     Scanner::Item agent;
     agent.id = "agents.claude";
@@ -208,6 +209,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
         // Checks the config as Hyprland does: its log first, then the result.
         {"Hyprland", "printf 'DEBUG ]: log\\n\\n======== Config parsing result:\\n\\n'; cat \"$F/errors\" 2>/dev/null || echo 'config ok'"},
         {"omarchy-shell", "true"},
+        {"omarchy-system", "true"},  // a test must never reach the real logout
         {"omarchy-show-done", "true"},
         {"systemctl", "fails && exit 1; true"},
         // Checks the password on stdin (-S -v), or runs a command, noting that the app's helper was there to ask.
@@ -235,6 +237,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
 QString packForSteps(const QString &dir, QStringList *items, const QString &password = {}) {
     const QString old = dir + "/home/alex";
     QList<Scanner::Item> packed = makePackHome(old);
+    QFile::link("/etc/hostname", old + "/Docs/outside");
     put(old, ".config/omarchy/themes/mine/colors.toml", "accent = \"#ffffff\"\n");
     put(old, ".local/share/icons/hicolor/256x256/apps/HEY.png", "png");
     Scanner::Item mine;
@@ -242,6 +245,14 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     mine.group = "reinstall";
     mine.travel = "copy";
     mine.tree = ".config/omarchy/themes/mine";
+    put(old, ".config/omarchy/plugins/pet/Main.qml", "Item {}\n");
+    Scanner::Item pet;
+    pet.id = "handmade.plugins.pet";
+    pet.group = "reinstall";
+    pet.label = "pet";
+    pet.travel = "copy";
+    pet.tree = ".config/omarchy/plugins/pet";
+    packed << pet;
     Scanner::Item icons;
     icons.id = "reinstall.webapps";
     icons.group = "reinstall";
@@ -1385,6 +1396,11 @@ private slots:
         QCOMPARE(skipped, QStringList({"Docs/outside: It is a link that leads outside the home folder.",
                                        ".config/app/keep.conf: Something was already there, so it was kept."}));
 
+        // A private folder is still private under its new name; one that was not private is as usual.
+        const auto others = QFileDevice::ReadGroup | QFileDevice::ReadOther;
+        QCOMPARE(QFile::permissions(home + "/.claude/projects/" + newDashed + "-Projects-site") & others, QFileDevice::Permissions());
+        QCOMPARE(QFile::permissions(home + "/.claude/projects") & others, QFileDevice::Permissions(others));
+
         // What the preview said is what happened: exactly those files now name the new home.
         const QMap<QString, QString> after = snapshot(home);
         QSet<QString> naming;
@@ -1865,10 +1881,11 @@ private slots:
         const QString old = dir.filePath("home/alex");
         QList<Scanner::Item> items = makePackHome(old);
         put(old, ".ssh/id_ed25519", "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n");
+        ::chmod(qPrintable(old + "/.ssh"), 0700);
         Scanner::Item ssh;
         ssh.id = "secrets.ssh";
         ssh.group = "secrets";
-        ssh.travel = "copy";
+        ssh.travel = "secret";
         ssh.tree = ".ssh";
         items << ssh;
         PackageWriter::Options options = packOptions(old, dir.filePath("package"));
@@ -1919,6 +1936,28 @@ private slots:
         const Restore::Result result = Restore::restore(package, restoreOptions);
         QVERIFY2(result.status == Restore::Result::Done, qPrintable(result.error));
         QCOMPARE(readFile(home + "/.ssh/id_ed25519"), readFile(old + "/.ssh/id_ed25519"));
+        const auto mode = [](const QString &path) {
+            struct stat st {};
+            return ::stat(qPrintable(path), &st) == 0 ? int(st.st_mode & 07777) : -1;
+        };
+        QCOMPARE(mode(home + "/.ssh"), 0700);
+
+        // A package from before folders' permissions were recorded keeps its secrets' folders private,
+        // and only those. One that claims odd permissions gets no special bits, and stays usable.
+        const int usual = mode(home + "/Docs");
+        for (const bool recorded : {false, true}) {
+            PackageReader::Package changed = package;
+            if (recorded)
+                changed.manifest.insert("folders", QJsonObject{{".ssh", 07055}});
+            else
+                changed.manifest.remove("folders");
+            restoreOptions.home = dir.filePath(recorded ? "home/odd" : "home/older");
+            restoreOptions.journal = restoreOptions.home + "-journal";
+            QDir().mkpath(restoreOptions.home);
+            QCOMPARE(Restore::restore(changed, restoreOptions).status, Restore::Result::Done);
+            QCOMPARE(mode(restoreOptions.home + "/.ssh"), recorded ? 0755 : 0700);
+            QCOMPARE(mode(restoreOptions.home + "/Docs"), usual);
+        }
         QCOMPARE(readFile(home + "/Docs/big video.mp4"), readFile(old + "/Docs/big video.mp4"));
 
         // A changed byte in a part is caught when it's read.
@@ -2008,6 +2047,28 @@ private slots:
         QCOMPARE(theme.foreground(), QColor("#202020"));
         QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
         QVERIFY(theme.light());
+    }
+
+    void themeDimsTextOnlyAsFarAsItReads() {
+        const auto luminance = [](const QColor &c) {
+            const auto linear = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+            return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
+        };
+        // Rosé Pine Dawn, Catppuccin Latte, Everforest, Tokyo Night and Gruvbox, where a fixed share fell short.
+        const QList<std::tuple<QString, QString, QString>> themes{
+            {"light", "#faf4ed", "#575279"}, {"light", "#eff1f5", "#4c4f69"}, {"dark", "#2d353b", "#d3c6aa"},
+            {"dark", "#1a1b26", "#a9b1d6"}, {"dark", "#282828", "#d4be98"}};
+        for (const auto &[mode, background, foreground] : themes) {
+            QTemporaryDir dir;
+            QVERIFY(QDir(dir.path()).mkpath("theme"));
+            QVERIFY(write(dir.path() + "/theme/colors.toml",
+                          QString("mode = \"%1\"\nbackground = \"%2\"\nforeground = \"%3\"\n").arg(mode, background, foreground).toUtf8()));
+            Theme theme(dir.path());
+            const double a = luminance(theme.dim()), b = luminance(theme.background());
+            const double contrast = (std::max(a, b) + .05) / (std::min(a, b) + .05);
+            QVERIFY2(contrast >= 4.5, qPrintable(background + ": " + QString::number(contrast)));
+            QVERIFY(theme.dim() != theme.foreground());  // still quieter than the text
+        }
     }
 
     void themeAsksHyprlandAgainOnlyWhenItReloads() {
@@ -2237,6 +2298,7 @@ private slots:
             QTest::keyClick(window, c);
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QTRY_VERIFY(item(window->contentItem(), "snapshotDone")->isVisible());
         // What the snapshot command printed is there under Show details.
         QTRY_VERIFY(item(window->contentItem(), "detailsButton")->isVisible());
         shot(window, "r2-done");
@@ -2317,9 +2379,40 @@ private slots:
         // A package that is neither an app nor a command isn't a row and isn't installed, only listed.
         QVERIFY(restore.outcomes().value(RestoreSteps::Apps).toMap().value("notes").toStringList().join('\n').contains("linux-firmware"));
         QVERIFY(!readFile(fake + "/log").contains("linux-firmware"));
+        // What's on screen, as text.
+        const auto texts = [&] {
+            QStringList all;
+            QList<QQuickItem *> walk{window->contentItem()};
+            while (!walk.isEmpty()) {
+                QQuickItem *at = walk.takeFirst();
+                if (!at->isVisible())
+                    continue;
+                if (at->property("text").isValid())
+                    all << at->property("text").toString();
+                walk += at->childItems();
+            }
+            return all;
+        };
+        // R tries again only what's missing: ghost is in the repositories by now.
+        QVERIFY(item(window->contentItem(), "retryButton")->isVisible());
+        write(fake + "/available", "base\ngit\nsteam\nghost\nhtop\n");
+        write(fake + "/log", "");
+        QTest::keyClick(window, Qt::Key_R);
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QVERIFY(restore.outcomes().value(RestoreSteps::Apps).toMap().value("missingIds").toStringList().isEmpty());
+        QVERIFY(readFile(fake + "/log").contains("omarchy-pkg-add ghost"));
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-aur-add"));
+        QVERIFY(!item(window->contentItem(), "retryButton")->isVisible());
         QTest::keyClick(window, Qt::Key_Return);
 
-        shot(window, "r3-apps-done");
+        QCOMPARE(restore.step(), int(RestoreSteps::PluginsThemes));
+        // The Apps step's output isn't shown as this step's.
+        QCOMPARE(restore.log(), QString());
+        // A plugin made by hand waits for its tick like one from git; a theme has no code to wait for.
+        QVERIFY(!restore.items().contains("handmade.plugins.pet") && restore.items().contains("handmade.themes.mine"));
+        QVERIFY(texts().contains("plugin made by hand") && texts().contains("theme made by hand"));
+        restore.setTicked("handmade.plugins.pet", true);
+        shot(window, "r3-plugins");
         QTest::keyClick(window, Qt::Key_Return);  // plugins and themes
         // The web app the Apps step just added is here now, but it stays among what was restored.
         QVERIFY(restore.items().contains("webapp:HEY"));
@@ -2348,6 +2441,9 @@ private slots:
             QCOMPARE(restore.doneItems().contains(row.toMap().value("id").toString()), row.toMap().value("ticked").toBool());
         QTest::keyClick(window, Qt::Key_Return);
 
+        QVERIFY(restore.checklist().value(0).toMap().value("size").toLongLong() > 700 * 1024);
+        shot(window, "r5-personal");
+        put(home, "Docs/run.sh", "mine\n");
         QTest::keyClick(window, Qt::Key_Return);  // personal files
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
         QCOMPARE(readFile(home + "/Docs/letter.txt"), QByteArray("dear"));
@@ -2359,6 +2455,20 @@ private slots:
         QCOMPARE(restore.step(), int(RestoreSteps::Finish));
         QCOMPARE(item(window->contentItem(), "stepHeading")->property("text").toString(), QString("Your new install is ready"));
         shot(window, "r8-finish");
+        // The theme from git, the theme made by hand and the plugin that was ticked.
+        QVERIFY2(texts().contains("3 added"), qPrintable(texts().join('\n')));
+        // A file that was here already was kept; a link leading outside was left out.
+        QVERIFY2(texts().contains("45 files written; 1 already here and kept; 1 left out"), qPrintable(texts().join('\n')));
+        // Enter asks before logging out, and Enter again stays: the keyboard starts on that answer.
+        auto *logOut = window->findChild<QObject *>("logOutQuestion");
+        for (const int key : {Qt::Key_Return, Qt::Key_Escape}) {
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_VERIFY(logOut->property("opened").toBool());
+            shot(window, "r8-log-out");
+            QTest::keyClick(window, Qt::Key(key));
+            QTRY_VERIFY(!logOut->property("visible").toBool());
+        }
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-system"));
         // The full report lists every step and how it went.
         const QByteArray report = readFile(restore.writeReport());
         QVERIFY2(report.contains("6. Personal files: done"), report.constData());
@@ -2379,7 +2489,9 @@ private slots:
         QVERIFY(QFileInfo::exists(home + "/Docs/letter.txt"));
         QMetaObject::invokeMethod(question, "accept");
         QTRY_VERIFY_WITH_TIMEOUT(restore.undone().contains("putBack"), 30000);
-        QVERIFY(!QFileInfo::exists(home + "/Docs"));
+        // Undo leaves only the file that was the user's own.
+        QCOMPARE(QDir(home + "/Docs").entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System), QStringList("run.sh"));
+        QCOMPARE(readFile(home + "/Docs/run.sh"), QByteArray("mine\n"));
         QTest::keyClick(window, Qt::Key_Return);  // Done
         QVERIFY(!restore.active());
         QVERIFY(!restore.canResume());
@@ -2448,6 +2560,17 @@ private slots:
         QVERIFY(restore->outcomes().value(0).toMap().value("inUse").toBool());
         QTRY_VERIFY(item(window->contentItem(), "restoreAnywayButton")->isVisible());
         shot(window, "r1-in-use");
+        // Another locked package opened now shows nothing of this one, and G doesn't move it on.
+        restore->openPath(index);
+        QTRY_VERIFY(item(window->contentItem(), "passwordPanel")->isVisible());
+        QVERIFY(!item(window->contentItem(), "restoreAnywayButton")->isVisible());
+        window->contentItem()->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_G);
+        restore->restoreAnyway();
+        QCOMPARE(restore->step(), int(RestoreSteps::Check));
+        restore->unlock("open sesame");
+        QTRY_VERIFY_WITH_TIMEOUT(!restore->needsPassword() && finished(), 30000);
+        QTRY_VERIFY(item(window->contentItem(), "restoreAnywayButton")->isVisible());
         QTest::keyClick(window, Qt::Key_G);
         QCOMPARE(restore->step(), int(RestoreSteps::Snapshot));
         QVERIFY(restore->outcomes().value(0).toMap().value("ok").toBool());
@@ -2695,6 +2818,30 @@ private slots:
         shot(window, "p2-preview-contents");
         QTest::mouseMove(window, QPoint(window->width() - 10, window->height() / 2));
         QTRY_VERIFY(!panel->isVisible());
+        // Sizes stay whole inside the list in the smallest window, with large text too.
+        const QSize usual = window->size();
+        for (const int text : {12, 18}) {
+            QVERIFY(write(dir.path() + "/user-shell.toml", "[font]\nbase-size = " + QByteArray::number(text) + "\n"));
+            QTRY_COMPARE(theme.textSize(), text);
+            window->resize(window->minimumSize());
+            QTest::qWait(100);
+            shot(window, QString("p2-smallest-%1").arg(text));
+            int sizes = 0;
+            QList<QQuickItem *> walk{list};
+            while (!walk.isEmpty()) {
+                QQuickItem *label = walk.takeFirst();
+                walk += label->childItems();
+                if (label->objectName() != QLatin1String("rowSize") || !label->isVisible())
+                    continue;
+                ++sizes;
+                QVERIFY(label->width() >= label->implicitWidth());
+                QVERIFY(label->mapToItem(list, QPointF(label->width(), 0)).x() <= list->width());
+            }
+            QVERIFY(sizes > 1);
+        }
+        QVERIFY(write(dir.path() + "/user-shell.toml", "[font]\nbase-size = 12\n"));
+        QTRY_COMPARE(theme.textSize(), 12);
+        window->resize(usual);
         if (!qEnvironmentVariableIsEmpty("OMAMOVE_SHOTS")) {
             // Only to look at: the packing screen, then how it ended.
             backend.pack();
@@ -2704,6 +2851,55 @@ private slots:
             QCoreApplication::removeTranslator(&translator);
             return;
         }
+
+        // Once an encrypted package is done its password is forgotten, and the fields show it.
+        backend.model()->setEncrypted(true);
+        auto *password = window->findChild<QQuickItem *>("password"), *again = window->findChild<QQuickItem *>("passwordAgain");
+        for (QQuickItem *field : {password, again}) {
+            QTRY_VERIFY(field && field->isVisible());
+            field->forceActiveFocus();
+            for (const char letter : QByteArray("made up"))
+                QTest::keyClick(window, letter);
+        }
+        QCOMPARE(backend.property("passwordAgain").toString(), QString("made up"));
+        // Tab goes on to the tick, Space ticks it, and it comes round to the list again.
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(item(window->contentItem(), "passwordSaved")->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(backend.property("passwordSaved").toBool());
+        QCOMPARE(backend.packBlocker(), QString());
+        QSet<QString> reached;
+        for (int i = 0; i < 14 && !list->hasActiveFocus(); ++i) {
+            QTest::keyClick(window, Qt::Key_Tab);
+            if (window->activeFocusItem())
+                reached << window->activeFocusItem()->objectName();
+        }
+        QVERIFY(list->hasActiveFocus());
+        QVERIFY(reached.contains("packButton"));
+        for (int i = 0; i < 6 && !item(window->contentItem(), "encryptSwitch")->hasActiveFocus(); ++i)
+            QTest::keyClick(window, Qt::Key_Tab);
+        QVERIFY(item(window->contentItem(), "encryptSwitch")->hasActiveFocus());
+        again->forceActiveFocus();
+        backend.pack();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.page(), QString("packed"), 30000);
+        QVERIFY(backend.packageSize() > 0);
+        // The hidden field doesn't keep the keyboard, so the keys work here.
+        QTRY_VERIFY(!again->hasActiveFocus());
+        {
+            auto *help = window->findChild<QObject *>("help");
+            QTest::keyClick(window, '?');
+            QTRY_VERIFY(help->property("opened").toBool());
+            QTest::keyClick(window, Qt::Key_Escape);
+            QTRY_VERIFY(!help->property("visible").toBool());
+        }
+        QCOMPARE(password->property("text").toString(), QString());
+        QCOMPARE(again->property("text").toString(), QString());
+        QVERIFY(!backend.property("passwordSaved").toBool());
+        QCOMPARE(backend.packBlocker(), QString("Type a password for the package."));
+        backend.model()->setEncrypted(false);
+        backend.backToStart();
+        QCOMPARE(backend.page(), QString("choose"));
+        list->forceActiveFocus();
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

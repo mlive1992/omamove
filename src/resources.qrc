@@ -13,6 +13,9 @@
         <file alias="Toggle.qml">Toggle.qml</file>
         <file alias="BottomBar.qml">BottomBar.qml</file>
         <file alias="OutlineButton.qml">OutlineButton.qml</file>
+        <file alias="ActionButton.qml">ActionButton.qml</file>
+        <file alias="Question.qml">Question.qml</file>
+        <file alias="BoxArrow.qml">BoxArrow.qml</file>
         <file alias="catalogue.json">catalogue.json</file>
         <file alias="omamove.svg">../share/omamove.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>

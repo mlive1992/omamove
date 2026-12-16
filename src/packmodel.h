@@ -18,6 +18,8 @@ class PackModel : public QAbstractListModel {
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     Q_PROPERTY(int itemCount READ itemCount NOTIFY selectionChanged)
     Q_PROPERTY(int lockedCount READ lockedCount NOTIFY selectionChanged)
+    // The kinds of tag the list has, for its legend.
+    Q_PROPERTY(QStringList tagKinds READ tagKinds NOTIFY selectionChanged)
     Q_PROPERTY(bool encrypted READ encrypted WRITE setEncrypted NOTIFY encryptedChanged)
 
 public:
@@ -58,6 +60,7 @@ public:
     int selectedCount() const;
     int itemCount() const { return int(m_entries.size()); }
     int lockedCount() const;
+    QStringList tagKinds() const;
     bool encrypted() const { return m_encrypted; }
     void setEncrypted(bool encrypted);
 
