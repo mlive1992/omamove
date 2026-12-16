@@ -32,7 +32,7 @@ jobs:
             # shortcut: the recipe isn't in omarchy-pkgs yet, so this copies its lists; delete this branch once it lands.
             depends=(age hicolor-icon-theme libarchive qt6-base qt6-declarative qt6-svg qt6-wayland xdg-desktop-portal)
             makedepends=(cmake gcc make pkgconf)
-            checkdepends=(zstd)
+            checkdepends=(ttf-liberation zstd)
           fi
           deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
           pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"

@@ -275,7 +275,7 @@ Item {
                         }
                         Label {
                             objectName: "rowSize"
-                            Layout.preferredWidth: win.textSize * 6
+                            Layout.preferredWidth: Math.max(implicitWidth, win.textSize * 6)
                             Layout.minimumWidth: Layout.preferredWidth
                             horizontalAlignment: Text.AlignRight
                             text: row.size > 0 ? win.formatSize(row.size) : "–"
