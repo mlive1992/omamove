@@ -1,6 +1,8 @@
 #include "restoresteps.h"
 
 #include "diagnosticlog.h"
+#include "pathsafety.h"
+#include "secret.h"
 #include "systemfacts.h"
 
 #include <QDir>
@@ -123,7 +125,8 @@ RestoreSteps::~RestoreSteps()
 {
     for (QThread *thread : std::as_const(m_threads))
         thread->wait();
-    m_identity.fill(0);
+    wipe(m_package.identity);
+    wipe(m_identity);
 }
 
 void RestoreSteps::watchState()
@@ -174,11 +177,10 @@ void RestoreSteps::givePassword(const QByteArray &password, const std::function<
     auto *check = new QProcess(this);
     check->setStandardOutputFile(QProcess::nullDevice());
     check->setStandardErrorFile(QProcess::nullDevice());
-    connect(check, &QProcess::finished, this, [this, check, password, then](int code, QProcess::ExitStatus status) {
+    connect(check, &QProcess::finished, this, [this, check, password = QByteArray(password), then](int code, QProcess::ExitStatus status) mutable {
         check->deleteLater();
-        QByteArray held = password;
-        const bool ok = status == QProcess::NormalExit && code == 0 && m_askpass.hold(held);
-        held.fill('\0');
+        const bool ok = status == QProcess::NormalExit && code == 0 && m_askpass.hold(password);
+        wipe(password);  // the helper holds it now, or no one does
         then(ok);
     });
     connect(check, &QProcess::errorOccurred, this, [check, then](QProcess::ProcessError error) {
@@ -188,7 +190,9 @@ void RestoreSteps::givePassword(const QByteArray &password, const std::function<
         }
     });
     check->start(QStringLiteral("sudo"), {"-k", "-S", "-p", "", "-v"});
-    check->write(password + '\n');
+    QByteArray line = password + '\n';
+    check->write(line);
+    wipe(line);
     check->closeWriteChannel();
 }
 
@@ -213,7 +217,10 @@ bool RestoreSteps::start(const QString &index, const QStringList &items, QString
     m_outcomes.clear();
     if (!openPackage(error))
         return false;
+    // Its journals keep the files a restore replaced, and its log what the installs said: the owner's only.
     QDir().mkpath(m_config.state);
+    for (const QString &folder : {QFileInfo(m_config.state).path(), m_config.state})
+        QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
     watchState();
     save();
     return true;
@@ -291,7 +298,7 @@ void RestoreSteps::runInBackground(const QString &script, const std::function<vo
     watchState();
     emit logChanged();
     QByteArray env = "export GIT_TERMINAL_PROMPT=0\n";
-    if (m_askpass.holding()) {
+    if (m_askpass.holding() && (m_step == Snapshot || m_step == Apps)) {
         const QString helper = m_config.state + QLatin1Char('/') + QLatin1String(Askpass::helperName);
         QFile::remove(helper);
         QFile::link(m_config.helper, helper);
@@ -473,8 +480,9 @@ void RestoreSteps::next()
     if (m_running || m_step == Finish || !current.finished || !current.ok)
         return;
     m_step = Step(m_step + 1);
-    // The password is for the installs; nothing after them calls sudo.
-    if (m_step > PluginsThemes)
+    // The password is for the snapshot and the installs; nothing after them calls sudo, and
+    // while it's held any program of this user could ask the helper for it.
+    if (m_step > Apps)
         m_askpass.forget();
     if (m_step == Finish)
         m_outcomes.insert(Finish, Outcome{true, true, {}, {}, {}, {}, false, {}, 0});
@@ -560,7 +568,7 @@ RestoreSteps::Outcome RestoreSteps::check()
     return o;
 }
 
-RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, const QString &name)
+RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, const QString &name, const QString &under)
 {
     QStringList ids;
     for (const QJsonValue &value : m_package.manifest.value("items").toArray()) {
@@ -586,6 +594,7 @@ RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, con
     options.omarchyConfig = m_config.omarchyPath + QStringLiteral("/config");
     options.skel = m_config.skel;
     options.items = ids;
+    options.under = under;
     options.progress = [this](qint64 done, qint64 total) {
         QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
         return !m_skip;
@@ -603,19 +612,65 @@ RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, con
 
 namespace {
 
+// What a package's lists may hold. Their names and addresses end up in commands, some run as
+// root, so one that could pass for an option (a leading -), leave its folder, or fetch from
+// anything but the web is left out, as if the list didn't have it.
+bool fits(const QString &value, const QString &pattern)
+{
+    return QRegularExpression(QStringLiteral("\\A(?:") + pattern + QStringLiteral(")\\z")).match(value).hasMatch();
+}
+const QString packageName = QStringLiteral("[a-z0-9@_+][a-z0-9@._+-]*");
+const QString flatpakId = QStringLiteral("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)+");
+const QString folderName = QStringLiteral("[A-Za-z0-9][A-Za-z0-9._-]*");
+
+bool validName(const QString &name) { return fits(name, folderName) && !name.contains(QLatin1String("..")); }
+
+bool validLine(const QString &list, const QString &line)
+{
+    if (list == QLatin1String("flatpak.txt"))
+        return fits(line, flatpakId);
+    if (list == QLatin1String("packages.txt") || list == QLatin1String("aur.txt"))
+        return fits(line, packageName);
+    return true;
+}
+
+bool validEntry(const QString &list, const QJsonObject &entry)
+{
+    if (list == QLatin1String("plugins.json") || list == QLatin1String("themes.json")) {
+        const QString url = entry.value("url").toString();
+        return validName(entry.value("name").toString())
+            && (entry.value("kind").toString() != QLatin1String("git") || fits(url, QStringLiteral("(?:https://|ssh://|git@[A-Za-z0-9.-]+:)[^\\s]+")));
+    }
+    if (list == QLatin1String("webapps.json")) {
+        const QString name = entry.value("name").toString(), iconFile = entry.value("iconFile").toString();
+        return fits(name, QStringLiteral("[^/\\x00-\\x1f.-][^/\\x00-\\x1f]*"))
+            && fits(entry.value("url").toString(), QStringLiteral("https?://[^\\s]+"))
+            && (iconFile.isEmpty() || PathSafety::isSafeRelative(iconFile));
+    }
+    return true;
+}
+
 QStringList reportLines(const PackageReader::Package &package, const QString &name)
 {
     for (const auto &[file, data] : package.report)
-        if (file == name)
-            return QString::fromUtf8(data).split('\n', Qt::SkipEmptyParts);
+        if (file == name) {
+            QStringList lines = QString::fromUtf8(data).split('\n', Qt::SkipEmptyParts);
+            lines.removeIf([&](const QString &line) { return !validLine(name, line); });
+            return lines;
+        }
     return {};
 }
 
 QJsonArray reportJson(const PackageReader::Package &package, const QString &name)
 {
     for (const auto &[file, data] : package.report)
-        if (file == name)
-            return QJsonDocument::fromJson(data).array();
+        if (file == name) {
+            QJsonArray kept;
+            for (const QJsonValue &value : QJsonDocument::fromJson(data).array())
+                if (validEntry(name, value.toObject()))
+                    kept << value;
+            return kept;
+        }
     return {};
 }
 
@@ -757,11 +812,13 @@ QString RestoreSteps::appsScript(Outcome *o)
                 wanted << quoted(id);
         if (!wanted.isEmpty())
             // As root, like the packages, so the password given in the app covers it too.
-            script << QStringLiteral("sudo flatpak install -y --noninteractive flathub ") + wanted.join(' ') + QStringLiteral(" || true");
+            script << QStringLiteral("sudo flatpak install -y --noninteractive flathub -- ") + wanted.join(' ') + QStringLiteral(" || true");
     }
     if (m_items.contains(QStringLiteral("reinstall.webapps"))) {
-        // The icons first, so each launcher finds its own rather than fetching one.
-        const Outcome icons = restoreGroups({QStringLiteral("reinstall.webapps")}, QStringLiteral("apps"));
+        // The icons first, so each launcher finds its own rather than fetching one. Only icons:
+        // the installs after them run with the password, so nothing else may land before them.
+        const Outcome icons = restoreGroups({QStringLiteral("reinstall.webapps")}, QStringLiteral("apps"),
+                                            QStringLiteral(".local/share/icons/"));
         o->skipped += icons.skipped;
         o->written += icons.written;
         for (const QJsonValue &value : reportJson(m_package, QStringLiteral("webapps.json"))) {
@@ -901,7 +958,7 @@ RestoreSteps::Outcome RestoreSteps::settings()
     // The old computer's theme, once its files are here: built in, or added in step 4.
     // shortcut: Undo doesn't switch the theme back; record the one before if that's wanted.
     const QString theme = m_package.manifest.value("theme").toString();
-    if (!theme.isEmpty() && m_items.contains(QStringLiteral("omarchy.state"))) {
+    if (validName(theme) && m_items.contains(QStringLiteral("omarchy.state"))) {
         int code = -1;
         if (QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/themes/") + theme)
             || QFileInfo::exists(m_config.omarchyPath + QStringLiteral("/themes/") + theme))
@@ -911,7 +968,7 @@ RestoreSteps::Outcome RestoreSteps::settings()
     }
     // The old computer's icon set, drawn in the theme's colors; its own icon drawings came with the settings.
     const QString iconSet = m_package.manifest.value("iconSet").toString();
-    if (!iconSet.isEmpty() && m_items.contains(QStringLiteral("omarchy.state"))) {
+    if (validName(iconSet) && m_items.contains(QStringLiteral("omarchy.state"))) {
         int code = -1;
         output(QStringLiteral("omarchy-icons-set"), {iconSet}, &code);
         if (code != 0)

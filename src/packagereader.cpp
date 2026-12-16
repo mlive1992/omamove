@@ -1,6 +1,8 @@
 #include "packagereader.h"
 
 #include "age.h"
+#include "pathsafety.h"
+#include "secret.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -41,9 +43,26 @@ la_ssize_t decryptedRead(struct archive *, void *context, const void **data)
     return n;
 }
 
+// A part's file, beside the index. A name in the index that leaves the folder, or a link, is
+// none: the index could otherwise have Omamove read, measure and checksum any file.
+QString partFile(const QString &folder, const QJsonObject &part)
+{
+    const QString name = part.value("file").toString();
+    if (!PathSafety::isSafeRelative(name) || name.contains('/'))
+        return {};
+    const QString path = QDir(folder).filePath(name);
+    return QFileInfo(path).isSymLink() ? QString() : path;
+}
+
+// The most the index's own files (its list and reports) may hold. A home of a million files
+// lists in a few hundred MB; a header claiming more is a damaged or crafted package.
+constexpr qint64 IndexLimit = qint64(1) << 30;
+
 std::unique_ptr<Opened> openArchive(const QString &path, const QByteArray &identity)
 {
     auto opened = std::make_unique<Opened>();
+    if (path.isEmpty())
+        return opened;  // libarchive would read standard input
     opened->a.reset(archive_read_new());
     archive_read_support_filter_zstd(opened->get());
     archive_read_support_format_tar(opened->get());
@@ -82,9 +101,18 @@ Package open(const QString &path, const QByteArray &identity)
     struct archive *a = opened->get();
     struct archive_entry *entry = nullptr;
     QByteArray manifest;
+    qint64 held = 0;
     while (a && archive_read_next_header(a, &entry) == ARCHIVE_OK) {
         const QString name = QString::fromUtf8(archive_entry_pathname_utf8(entry));
-        QByteArray data(archive_entry_size(entry), Qt::Uninitialized);
+        if (name != QLatin1String("manifest.json") && !name.startsWith(QLatin1String("report/")))
+            continue;  // libarchive skips what isn't read
+        const qint64 size = archive_entry_size(entry);
+        if (size < 0 || size > IndexLimit - held) {
+            manifest.clear();
+            break;
+        }
+        held += size;
+        QByteArray data(size, Qt::Uninitialized);
         if (archive_read_data(a, data.data(), data.size()) != data.size())
             break;
         if (name == QLatin1String("manifest.json"))
@@ -108,7 +136,12 @@ Package open(const QString &path, const QByteArray &identity)
     const QJsonArray parts = package.manifest.value("parts").toArray();
     for (int i = 0; i < parts.size(); ++i) {
         const QJsonObject part = parts[i].toObject();
-        const QFileInfo file(QDir(package.folder).filePath(part.value("file").toString()));
+        const QString name = partFile(package.folder, part);
+        if (name.isEmpty()) {
+            package.error = tr("This isn't an Omamove package, or it is damaged.");
+            return package;
+        }
+        const QFileInfo file(name);
         if (!file.isFile()) {
             package.error = tr("Part %1 is missing. Put every part in the folder with %2.")
                                 .arg(i + 1).arg(info.fileName());
@@ -133,7 +166,7 @@ Package unlock(const QString &path, const QString &password, bool *wrongPassword
         return package;
     }
     Package package = open(path, identity);
-    identity.fill(0);
+    wipe(identity);  // the package holds it now
     return package;
 }
 
@@ -146,7 +179,7 @@ QString verify(const Package &package, const std::function<bool(qint64, qint64)>
     QByteArray buffer(4 << 20, Qt::Uninitialized);
     for (int i = 0; i < parts.size(); ++i) {
         const QJsonObject part = parts[i].toObject();
-        QFile file(QDir(package.folder).filePath(part.value("file").toString()));
+        QFile file(partFile(package.folder, part));
         if (!file.open(QIODevice::ReadOnly))
             return tr("Part %1 is missing. Put every part in the folder with %2.").arg(i + 1).arg(package.name + ".omamove");
         QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -189,8 +222,7 @@ bool forEachMember(const Package &package, const std::function<bool(const QJsonO
     for (int number = 1; number <= list.size(); ++number) {
         if (!parts.contains(number))
             continue;
-        const auto opened = openArchive(QDir(package.folder).filePath(list[number - 1].toObject().value("file").toString()),
-                                        package.identity);
+        const auto opened = openArchive(partFile(package.folder, list[number - 1].toObject()), package.identity);
         struct archive *a = opened->get();
         if (!a) {
             *error = tr("Part %1 is incomplete or damaged.").arg(number);

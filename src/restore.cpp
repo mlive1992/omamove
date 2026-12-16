@@ -71,6 +71,26 @@ QByteArray checksum(const QString &path)
 }
 
 // Removes a file or link, never a folder.
+// Whether a folder on the way to rel is a link, which would carry a removal or a move elsewhere.
+bool linkOnTheWay(const QString &home, const QString &rel)
+{
+    const QString parent = QFileInfo(rel).path();
+    return parent != QLatin1String(".") && PathSafety::hasSymlink(home, parent);
+}
+
+// Where path really is: its deepest existing folder with every link on the way followed, then
+// the rest. A link that looks as if it stays in home can lead out through a link already there.
+QString realPath(const QString &path)
+{
+    QString existing = path, rest;
+    while (!QFileInfo(existing).exists() && !QFileInfo(existing).isSymLink() && existing != QLatin1String("/")) {
+        rest = QFileInfo(existing).fileName() + (rest.isEmpty() ? QString() : '/' + rest);
+        existing = QFileInfo(existing).path();
+    }
+    const QString real = QFileInfo(existing).canonicalFilePath();
+    return rest.isEmpty() ? real : real + '/' + rest;
+}
+
 bool removeFile(const QString &path)
 {
     return ::unlink(encoded(path).constData()) == 0 || errno == ENOENT;
@@ -120,12 +140,14 @@ QList<Entry> readJournal(const QString &folder, QStringList *dirs)
         return entries;
     while (!file.atEnd()) {
         const QJsonObject line = QJsonDocument::fromJson(file.readLine()).object();
+        // Omamove wrote it, but anything of this user's could have: a path leaving home is ignored.
         if (line.contains("dir")) {
-            *dirs << line.value("dir").toString();
+            if (PathSafety::isSafeRelative(line.value("dir").toString()))
+                *dirs << line.value("dir").toString();
             continue;
         }
         const QString path = line.value(line.contains("intent") ? "intent" : line.contains("done") ? "done" : "dropped").toString();
-        if (path.isEmpty())
+        if (!PathSafety::isSafeRelative(path))
             continue;
         if (!index.contains(path)) {
             index.insert(path, int(entries.size()));
@@ -150,6 +172,8 @@ QList<Entry> readJournal(const QString &folder, QStringList *dirs)
 void rollBack(const QString &home, const QString &journal, const Entry &entry)
 {
     const QString target = home + '/' + entry.path, backup = journal + QStringLiteral("/backup/") + entry.path;
+    if (linkOnTheWay(home, entry.path))
+        return;  // it would act outside where the restore wrote
     removeFile(tempFor(target));
     removeFile(target);
     if (entry.backup && exists(backup))
@@ -184,7 +208,10 @@ QString targetOf(const QJsonObject &member, const ItemInfo &item, const QString 
 
 bool rewrites(const QJsonObject &member, const ItemInfo &item, const QString &from, const QString &to)
 {
-    return !item.personal && from != to && member.value("homePath").toString() == QLatin1String("text");
+    // Packing only marks files it read whole, 64 MB at most; a bigger one, or one in pieces, is a
+    // crafted index, and rewriting it would hold all of it in memory.
+    return !item.personal && from != to && member.value("homePath").toString() == QLatin1String("text")
+        && !member.contains("pieces") && member.value("size").toInteger() <= 64 * 1024 * 1024;
 }
 
 // A file a fresh install put there: Omarchy's copy of a setting, the new user's
@@ -261,6 +288,8 @@ Result restore(const PackageReader::Package &package, const Options &options)
             continue;
         const QString path = member.value("path").toString();
         const QString target = targetOf(member, *item, from, home);
+        if (!options.under.isEmpty() && (!target.startsWith(options.under) || member.contains("target")))
+            continue;
         if (!PathSafety::isSafeRelative(path) || !PathSafety::isSafeRelative(target)
             || !member.value("name").toString().startsWith(QStringLiteral("files/") + path)) {
             result.error = tr("The package names a file outside the home folder, so it can't be restored: %1").arg(path);
@@ -304,7 +333,10 @@ Result restore(const PackageReader::Package &package, const Options &options)
         result.error = tr("Could not write to %1.").arg(options.journal);
         return result;
     }
-    const QString journalDir = QDir::cleanPath(options.journal);
+    // Omamove's own folders, whichever step this is: a package writing its journals or its
+    // source could make a later step, or Undo, act on files it never restored.
+    const QStringList ownFolders{QDir::cleanPath(options.journal), home + QStringLiteral("/.local/state/omamove"),
+                                 home + QStringLiteral("/.local/share/omamove")};
 
     // The file being written, which for a big one spans several members.
     struct Open {
@@ -364,7 +396,7 @@ Result restore(const PackageReader::Package &package, const Options &options)
                 abandon(tr("Part of it is missing from the package."));
             if (written.contains(rel) || skippedPaths.contains(rel))
                 return next();
-            if (PathSafety::isBeneath(target, journalDir))
+            if (std::any_of(ownFolders.cbegin(), ownFolders.cend(), [&](const QString &own) { return PathSafety::isBeneath(target, own); }))
                 return skip(tr("Omamove's own files are not restored."));
 
             // Folders on the way, journalled before they are made so Undo can remove them.
@@ -400,7 +432,7 @@ Result restore(const PackageReader::Package &package, const Options &options)
                     pointsTo = QString::fromUtf8(PathRewrite::rewrite(link.toUtf8(), from, home));
                 const QString resolved = QDir::cleanPath(QDir::isAbsolutePath(pointsTo)
                                                              ? pointsTo : QFileInfo(target).absolutePath() + '/' + pointsTo);
-                if (!PathSafety::isBeneath(resolved, home))
+                if (!PathSafety::isBeneath(resolved, home) || !PathSafety::isBeneath(realPath(resolved), realPath(home)))
                     return skip(tr("It is a link that leads outside the home folder."));
                 journal.add({{"intent", rel}, {"backup", there}});
                 if (there && !moveTo(target, journal.backup(rel))) {
@@ -458,7 +490,10 @@ Result restore(const PackageReader::Package &package, const Options &options)
             }
             const QByteArrayView chunk(buffer.constData(), n);
             hash.addData(chunk);
-            if (open->rewrite)
+            if (open->rewrite && open->content.size() + n > size) {
+                abandon(tr("It is damaged in the package."));  // longer than the index says
+                return next();
+            } else if (open->rewrite)
                 open->content += chunk;
             else {
                 open->whole.addData(chunk);
@@ -484,7 +519,7 @@ Result restore(const PackageReader::Package &package, const Options &options)
         }
 
         // Whole: its permissions and time, then into place.
-        ::fchmod(open->fd, mode_t(member.value("mode").toInt() & 07777));
+        ::fchmod(open->fd, mode_t(member.value("mode").toInt() & (options.under.isEmpty() ? 0777 : 0666)));  // never setuid, setgid or sticky
         setTimes(open->fd, member);
         ::close(open->fd);
         open->fd = -1;
@@ -530,7 +565,7 @@ UndoResult undo(const QString &journal, const QString &home)
     for (auto it = entries.crbegin(); it != entries.crend(); ++it) {
         const Entry &entry = *it;
         const QString target = home + '/' + entry.path, backup = journal + QStringLiteral("/backup/") + entry.path;
-        if (entry.dropped)
+        if (entry.dropped || linkOnTheWay(home, entry.path))
             continue;
         if (!entry.done) {
             rollBack(home, journal, entry);

@@ -11,6 +11,8 @@
 
 namespace Age {
 
+// Whether a password can go through a terminal as typed: no line breaks or other control characters.
+bool typeable(const QString &password);
 bool available();
 
 struct Key {

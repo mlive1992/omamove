@@ -1,10 +1,12 @@
 #include "backend.h"
 
+#include "age.h"
 #include "diagnosticlog.h"
 #include "filepicker.h"
 #include "packagewriter.h"
 #include "scanner.h"
 #include "systemfacts.h"
+#include "secret.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -99,7 +101,7 @@ QString Backend::packageName() const
 bool Backend::unfinishedHere() const
 {
     return !m_destination.isEmpty()
-        && !PackageWriter::unfinished(QDir(m_destination).filePath(packageName()), packageName()).isEmpty();
+        && !PackageWriter::unfinished(QDir(m_destination).filePath(packageName()), packageName(), m_home).isEmpty();
 }
 
 double Backend::estimateSeconds() const
@@ -125,6 +127,8 @@ QString Backend::packBlocker() const
     if (m_model.encrypted() && !unfinishedHere()) {
         if (m_password.isEmpty())
             return tr("Type a password for the package.");
+        if (!Age::typeable(m_password))
+            return tr("A password can't hold tabs, line breaks or other control characters.");
         if (m_password != m_passwordAgain)
             return tr("The two passwords don't match.");
         if (!m_passwordSaved)
@@ -205,7 +209,7 @@ void Backend::setDestination(const QString &folder)
 
 void Backend::discardUnfinished()
 {
-    PackageWriter::discard(QDir(m_destination).filePath(packageName()), packageName());
+    PackageWriter::discard(QDir(m_destination).filePath(packageName()), packageName(), m_home);
     emit destinationChanged();
 }
 
@@ -291,8 +295,11 @@ void Backend::pack()
         QMetaObject::invokeMethod(this, [this, result] {
             m_skipped = result.skipped + result.changed;
             m_error = result.error;
-            if (result.status == PackageWriter::Result::Done)
+            if (result.status == PackageWriter::Result::Done) {
                 m_done = m_total;
+                wipe(m_password);  // the package's key is locked with it; nothing needs it now
+                wipe(m_passwordAgain);
+            }
             emit progressChanged();
             emit resultChanged();
             const QString page = result.status == PackageWriter::Result::Done ? QStringLiteral("packed")

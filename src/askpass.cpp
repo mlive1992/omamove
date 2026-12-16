@@ -1,5 +1,7 @@
 #include "askpass.h"
 
+#include "secret.h"
+
 #include <QCoreApplication>
 #include <QFile>
 #include <QLocalServer>
@@ -32,7 +34,7 @@ int answer()
     if (password.isEmpty())
         return 1;
     std::fwrite(password.constData(), 1, size_t(password.size()), stdout);
-    password.fill('\0');
+    wipe(password);
     return 0;
 }
 
@@ -48,7 +50,7 @@ QByteArray fetch(const QString &path)
     while (!password.endsWith('\n') && socket.waitForReadyRead(5000))
         password += socket.readAll();
     if (!password.endsWith('\n')) {
-        password.fill('\0');
+        wipe(password);
         return {};
     }
     return password;
@@ -88,8 +90,7 @@ bool Server::hold(const QByteArray &password)
 
 void Server::forget()
 {
-    m_password.fill('\0');
-    m_password.clear();
+    wipe(m_password);
     delete m_server;
     m_server = nullptr;
 }

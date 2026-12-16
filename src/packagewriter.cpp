@@ -2,6 +2,7 @@
 
 #include "age.h"
 #include "pathrewrite.h"
+#include "secret.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -37,9 +38,11 @@ QString writeFailure(const QString &folder)
 {
     const QStorageInfo storage(folder);
     // One byte, flushed to the drive itself: the error it meets says what's wrong.
-    const QByteArray probe = QFile::encodeName(QDir(folder).filePath(QStringLiteral(".omamove-probe")));
+    // A new file with a name no one could have put a link at first, so it never writes elsewhere.
+    const QByteArray probe = QFile::encodeName(QDir(folder).filePath(
+        QStringLiteral(".omamove-probe-%1").arg(QRandomGenerator::system()->generate64(), 16, 16, QChar('0'))));
     int error = 0;
-    const int fd = ::open(probe.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    const int fd = ::open(probe.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         error = errno;
     } else {
@@ -64,16 +67,31 @@ using EntryPtr = std::unique_ptr<struct archive_entry, void (*)(struct archive_e
 
 struct Paths {
     QString base;  // <folder>/<name>.omamove, the index
+    QString work;  // the checkpoint's folder, on this computer
     QString part(qint64 n) const { return base + QStringLiteral(".%1").arg(n, 3, 10, QChar('0')); }
-    QString progress() const { return base + QStringLiteral(".progress"); }
-    QString files() const { return base + QStringLiteral(".files"); }
-    QString records() const { return base + QStringLiteral(".records"); }
+    QString progress() const { return work + QStringLiteral("/progress"); }
+    QString files() const { return work + QStringLiteral("/files"); }
+    QString records() const { return work + QStringLiteral("/records"); }
     QString key() const { return base + QStringLiteral(".key"); }
 };
 
-Paths pathsFor(const QString &folder, const QString &name)
+// The checkpoint lists every path packed, with its checksum: unencrypted, it would tell anyone
+// holding the drive what an encrypted package holds, and a drive keeps what was deleted. So it
+// stays in the home folder, readable by its owner only, keyed by where the package goes.
+Paths pathsFor(const QString &folder, const QString &name, const QString &home)
 {
-    return {QDir(folder).filePath(name + QStringLiteral(".omamove"))};
+    const QString base = QDir(folder).filePath(name + QStringLiteral(".omamove"));
+    const QByteArray key = QCryptographicHash::hash(QFileInfo(base).absoluteFilePath().toUtf8(), QCryptographicHash::Sha256).toHex().left(16);
+    return {base, home + QStringLiteral("/.local/state/omamove/packing/") + QString::fromLatin1(key)};
+}
+
+bool makePrivateFolder(const QString &path)
+{
+    if (!QDir().mkpath(path))
+        return false;
+    for (QString at = path; at.contains(QLatin1String("/.local/state/omamove")); at = QFileInfo(at).path())
+        QFile::setPermissions(at, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    return true;
 }
 
 struct Stat {
@@ -369,7 +387,7 @@ QString pieceName(const QString &name, qint64 piece)
 Result pack(const QList<Scanner::Item> &items, const Options &options)
 {
     Result result;
-    const Paths paths = pathsFor(options.folder, options.name);
+    const Paths paths = pathsFor(options.folder, options.name, options.home);
     const qint64 chunk = options.partSize - options.partSize / 16;  // a piece, leaving room for headers
     State state;
 
@@ -396,6 +414,10 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
         }
         QSaveFile list(paths.files());
         list.setDirectWriteFallback(false);
+        if (!makePrivateFolder(paths.work)) {
+            result.error = writeFailure(paths.work);
+            return result;
+        }
         if (!QDir().mkpath(options.folder) || !list.open(QIODevice::WriteOnly)) {
             result.error = writeFailure(options.folder);
             return result;
@@ -404,7 +426,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
             // The package's own key, locked with the password; only the public half stays in memory.
             Age::Key key = Age::generate(&result.error);
             const bool locked = !key.recipient.isEmpty() && Age::lock(key.identity, options.password, paths.key(), &result.error);
-            key.identity.fill(0);
+            wipe(key.identity);
             if (!locked)
                 return result;
             state.recipient = key.recipient;
@@ -682,6 +704,7 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     QFile::remove(paths.progress());
     QFile::remove(paths.files());
     QFile::remove(paths.records());
+    QDir().rmdir(paths.work);
 
     result.status = Result::Done;
     result.parts = int(state.parts.size());
@@ -690,21 +713,25 @@ Result pack(const QList<Scanner::Item> &items, const Options &options)
     return result;
 }
 
-QStringList unfinished(const QString &folder, const QString &name)
+QStringList unfinished(const QString &folder, const QString &name, const QString &home)
 {
     QStringList ids;
-    for (const QJsonValue &item : loadJson(pathsFor(folder, name).progress()).value("items").toArray())
+    for (const QJsonValue &item : loadJson(pathsFor(folder, name, home).progress()).value("items").toArray())
         ids << item.toObject().value("id").toString();
     return ids;
 }
 
-void discard(const QString &folder, const QString &name)
+void discard(const QString &folder, const QString &name, const QString &home)
 {
-    const Paths paths = pathsFor(folder, name);
+    const Paths paths = pathsFor(folder, name, home);
     for (qint64 n = 1; QFileInfo::exists(paths.part(n)); ++n)
         QFile::remove(paths.part(n));
     for (const QString &path : {paths.progress(), paths.files(), paths.records(), paths.key(), paths.base + QStringLiteral(".tmp")})
         QFile::remove(path);
+    // Omamove 0.2.1 and older kept the checkpoint on the drive, beside the parts.
+    for (const char *old : {".progress", ".files", ".records"})
+        QFile::remove(paths.base + QLatin1String(old));
+    QDir().rmdir(paths.work);
 }
 
 bool hasRoomFor(const QString &folder, qint64 bytes)
@@ -762,16 +789,18 @@ QString readme(const QString &name, bool encrypted)
                "To restore it, install Omamove on the new computer and open %1.omamove.\n"
                "\n"
                "To get the files back by hand, without Omamove, run these commands in this\n"
-               "folder. They need age (omarchy-pkg-add age), zstd and tar. The first asks for\n"
-               "the password and keeps the unlocked key in memory only.\n"
+               "folder. They need age (omarchy-pkg-add age), zstd and tar. The second asks for\n"
+               "the password; the unlocked key is kept in memory only, readable by you alone,\n"
+               "and the last command removes it.\n"
                "\n"
-               "    age -d -o /dev/shm/omamove.key %1.omamove.key\n"
+               "    key=$(mktemp -p \"${XDG_RUNTIME_DIR:-/dev/shm}\")\n"
+               "    age -d %1.omamove.key > \"$key\"\n"
                "    mkdir restored && cd restored\n"
-               "    for p in ../%1.omamove.[0-9][0-9][0-9]; do age -d -i /dev/shm/omamove.key -- \"$p\" | zstd -dc | tar -x; done\n"
+               "    for p in ../%1.omamove.[0-9][0-9][0-9]; do age -d -i \"$key\" -- \"$p\" | zstd -dc | tar -x; done\n"
                "    find files -name '*.omamove-piece-0001' -print0 | while IFS= read -r -d '' first; do\n"
                "      f=${first%.omamove-piece-0001}; cat -- \"$f\".omamove-piece-* > \"$f\" && touch -r \"$first\" -- \"$f\" && rm -- \"$f\".omamove-piece-*\n"
                "    done\n"
-               "    rm /dev/shm/omamove.key\n"
+               "    rm -f -- \"$key\"\n"
                "\n"
                "Your files are then in restored/files, laid out as they were in your home folder.\n")
         .arg(name);

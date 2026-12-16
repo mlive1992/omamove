@@ -1,9 +1,13 @@
 #include "age.h"
 
+#include "secret.h"
+
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QFile>
 #include <QStandardPaths>
+
+#include <algorithm>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -30,6 +34,12 @@ struct TtyResult {
 TtyResult runWithPassword(const QStringList &arguments, const QByteArray &input, const QString &password)
 {
     TtyResult result;
+    // The terminal reads a line, so a line break ends the password early and other control
+    // characters erase, or stop age: such a password couldn't be typed back in either.
+    if (!Age::typeable(password)) {
+        result.errors = "the password holds a control character";
+        return result;
+    }
     int master = -1, slave = -1;
     if (::openpty(&master, &slave, nullptr, nullptr, nullptr) != 0)
         return result;
@@ -68,7 +78,7 @@ TtyResult runWithPassword(const QStringList &arguments, const QByteArray &input,
         }
         process.waitForFinished(20);
     }
-    answer.fill(0);
+    wipe(answer);
     ::close(master);
     if (process.state() != QProcess::NotRunning) {
         process.kill();
@@ -83,6 +93,11 @@ TtyResult runWithPassword(const QStringList &arguments, const QByteArray &input,
 }
 
 namespace Age {
+
+bool typeable(const QString &password)
+{
+    return std::none_of(password.cbegin(), password.cend(), [](QChar c) { return c.category() == QChar::Other_Control; });
+}
 
 bool available()
 {
@@ -100,7 +115,7 @@ Key generate(QString *error)
         if (line.startsWith("# public key: "))
             key.recipient = QString::fromLatin1(line.mid(14).trimmed());
     if (process.exitCode() != 0 || key.recipient.isEmpty() || !key.identity.contains("AGE-SECRET-KEY-")) {
-        key.identity.fill(0);
+        wipe(key.identity);
         key = {};
         *error = tr("age couldn't make a key for the package.");
     }
@@ -126,10 +141,10 @@ QByteArray unlock(const QString &path, const QString &password, QString *error, 
         *error = tr("The package's key file is missing. Put %1 back in the folder with the package.").arg(path.section('/', -1));
         return {};
     }
-    TtyResult result = runWithPassword({QStringLiteral("--decrypt"), path}, {}, password);
+    TtyResult result = runWithPassword({QStringLiteral("--decrypt"), QStringLiteral("--"), path}, {}, password);
     if (result.ok && result.output.contains("AGE-SECRET-KEY-"))
         return result.output;
-    result.output.fill(0);
+    wipe(result.output);
     if (result.errors.contains("incorrect passphrase")) {
         if (wrongPassword)
             *wrongPassword = true;
@@ -194,7 +209,7 @@ bool Encrypter::finish()
 Decrypter::Decrypter(const QString &path, const QByteArray &identity)
 {
     // The identity goes in on standard input, never into a file.
-    m_process.start(program, {QStringLiteral("--decrypt"), QStringLiteral("--identity"), QStringLiteral("-"), path});
+    m_process.start(program, {QStringLiteral("--decrypt"), QStringLiteral("--identity"), QStringLiteral("-"), QStringLiteral("--"), path});
     m_process.waitForStarted();
     m_process.write(identity);
     m_process.closeWriteChannel();

@@ -35,6 +35,7 @@
 #include "restoresteps.h"
 #include "pathsafety.h"
 #include "scanner.h"
+#include "secret.h"
 #include "systemfacts.h"
 #include "theme.h"
 #include "translator.h"
@@ -877,6 +878,9 @@ private slots:
         QVERIFY(put(home, ".config/BraveSoftware/Brave-Browser/Default/Login Data"));
         QVERIFY(put(home, ".config/BraveSoftware/Brave-Browser/Default/Bookmarks"));
         QVERIFY(put(home, ".config/BraveSoftware/Brave-Browser/Default/Cache/data_1"));
+        QVERIFY(put(home, ".config/BraveSoftware/Brave-Browser/Default/Local Extension Settings/vault/000003.log"));
+        QVERIFY(put(home, ".local/share/opencode/auth.json"));
+        QVERIFY(put(home, ".local/share/opencode/storage/session.json"));
         QVERIFY(put(home, ".config/someapp/app.conf", "12345"));
         QVERIFY(put(home, ".config/someapp/node_modules/dep.js"));
         QVERIFY(put(home, ".local/share/otherapp/data.db"));
@@ -922,8 +926,12 @@ private slots:
         // Secrets land in secret items, never in the ordinary ones beside them.
         QCOMPARE(paths("secret.ssh"), QStringList{".ssh/id_ed25519"});
         QCOMPARE(paths("agents.claude-code.token"), QStringList{".claude/.credentials.json"});
-        QCOMPARE(paths("browsers.chromium-family.secrets"), QStringList{".config/BraveSoftware/Brave-Browser/Default/Login Data"});
+        QVERIFY(paths("browsers.chromium-family.secrets").contains(".config/BraveSoftware/Brave-Browser/Default/Login Data"));
         QCOMPARE(paths("browsers.brave"), QStringList{".config/BraveSoftware/Brave-Browser/Default/Bookmarks"});
+        // Extension storage holds password-manager vaults, and agents keep API keys in files of their own.
+        QVERIFY(paths("browsers.chromium-family.secrets").contains(".config/BraveSoftware/Brave-Browser/Default/Local Extension Settings/vault/000003.log"));
+        QCOMPARE(paths("agents.opencode.token"), QStringList{".local/share/opencode/auth.json"});
+        QCOMPARE(paths("agents.opencode"), QStringList{".local/share/opencode/storage/session.json"});
         QCOMPARE(find(items, "secret.ssh")->travel, QString("secret"));
         // Memory is a setting; the rest of the projects folder is sessions.
         QCOMPARE(paths("agents.claude-code.settings"), QStringList({".claude/projects/-home-me/memory/note.md", ".claude/settings.json"}));
@@ -1034,12 +1042,37 @@ private slots:
                  QByteArray("file:///home/anna/Projects Projects"));
     }
 
+    void packageListsLeaveOutWhatCouldPassForAnOption() {
+        // Names from a package reach commands, some as root: anything that could be an option,
+        // leave its folder, or fetch from other than the web never becomes a row.
+        PackageReader::Package package;
+        package.report = {
+            {"packages.txt", "steam\n-x\n--overwrite=*\n"},
+            {"flatpak.txt", "org.example.App\n--from=evil\n"},
+            {"themes.json", "[{\"name\":\"tokyo\",\"kind\":\"git\",\"url\":\"https://example.com/t.git\"},"
+                            "{\"name\":\"ssh\",\"kind\":\"git\",\"url\":\"git@example.com:me/t.git\"},"
+                            "{\"name\":\"ext\",\"kind\":\"git\",\"url\":\"ext::sh -c id\"},"
+                            "{\"name\":\"../up\",\"kind\":\"git\",\"url\":\"https://example.com/u.git\"}]"},
+            {"webapps.json", "[{\"name\":\"HEY Mail\",\"url\":\"https://hey.com\"},{\"name\":\"../x\",\"url\":\"https://a.com\"},"
+                             "{\"name\":\"Files\",\"url\":\"file:///etc/passwd\"},{\"name\":\"Icon\",\"url\":\"https://b.com\",\"iconFile\":\"../../etc/x\"}]"},
+        };
+        QStringList ids;
+        for (const RestoreSteps::Choice &choice : RestoreSteps::installChoices(package))
+            ids << choice.id;
+        ids.sort();
+        QCOMPARE(ids, QStringList({"app:org.example.App", "app:steam", "theme:ssh", "theme:tokyo", "tools:repo", "webapp:HEY Mail"}));
+    }
+
     void pluginsAndThemesKnowWhereTheyCameFrom() {
         QTemporaryDir dir;
         const QString home = QDir(dir.path()).canonicalPath();
         const QString plugins = home + "/.config/omarchy/plugins";
         QVERIFY(put(plugins, "from.git/.git/config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.com/p.git\n"));
         QVERIFY(put(plugins, "by.hand/manifest.json"));
+        // A token in the address stays behind; ssh's user and scp-style addresses are kept as they are.
+        QVERIFY(put(plugins, "token.git/.git/config", "[remote \"origin\"]\n\turl = https://me:ghp_secret@example.com/t.git\n"));
+        QVERIFY(put(plugins, "ssh.git/.git/config", "[remote \"origin\"]\n\turl = ssh://git:pw@example.com/s.git\n"));
+        QVERIFY(put(plugins, "scp.git/.git/config", "[remote \"origin\"]\n\turl = git@example.com:me/s.git\n"));
         QVERIFY(put(plugins, ".old.lock.bak/manifest.json"));
         QVERIFY(put(home, "Projects/mine/manifest.json"));
         QVERIFY(QFile::link(home + "/Projects/mine", plugins + "/linked.home"));
@@ -1051,7 +1084,9 @@ private slots:
             seen << source.name + "=" + source.kind + ":" + source.url + source.target;
         QCOMPARE(seen, QStringList({"by.hand=hand-made:", "from.git=git:https://example.com/p.git",
                                     "linked.home=link:" + home + "/Projects/mine",
-                                    "linked.package=package:/usr/share/some-package/plugin"}));
+                                    "linked.package=package:/usr/share/some-package/plugin",
+                                    "scp.git=git:git@example.com:me/s.git", "ssh.git=git:ssh://git@example.com/s.git",
+                                    "token.git=git:https://example.com/t.git"}));
         QVERIFY(SystemFacts::sources(home, ".config/omarchy/themes").isEmpty());
     }
 
@@ -1065,8 +1100,13 @@ private slots:
         QVERIFY(put(home, ".local/share/applications/Excel.desktop",
                     "[Desktop Entry]\nName=Excel\nExec=omarchy-launch-webapp \"https://excel.cloud.microsoft/\"\n"));
         QVERIFY(put(home, ".local/share/applications/Editor.desktop", "[Desktop Entry]\nName=Editor\nExec=nvim %F\n"));
+        // An icon outside the home folder isn't packed: the new install has its own copy, or none.
+        QVERIFY(put(home, ".local/share/applications/Wiki.desktop",
+                    "[Desktop Entry]\nName=Wiki\nExec=omarchy-launch-webapp https://wiki.example.com\nIcon=/usr/share/icons/wiki.png\n"));
         const QList<SystemFacts::WebApp> apps = SystemFacts::webApps(home);
-        QCOMPARE(apps.size(), 2);
+        QCOMPARE(apps.size(), 3);
+        QCOMPARE(apps[2].name, QString("Wiki"));
+        QVERIFY(apps[2].iconFile.isEmpty());
         // A quoted address loses its quotes, so the new launcher opens it.
         QCOMPARE(apps[1].url, QString("https://excel.cloud.microsoft/"));
         QCOMPARE(apps[0].name, QString("Chat"));
@@ -1160,13 +1200,13 @@ private slots:
             options.progress = [&](qint64 done, qint64) { return done < stop; };
             const PackageWriter::Result stopped = PackageWriter::pack(items, options);
             QVERIFY2(stopped.status == PackageWriter::Result::Cancelled, qPrintable(QString::number(stop)));
-            QCOMPARE(PackageWriter::unfinished(out, options.name), QStringList({"personal:Docs", "apps.app"}));
+            QCOMPARE(PackageWriter::unfinished(out, options.name, home), QStringList({"personal:Docs", "apps.app"}));
             QVERIFY(!QFileInfo::exists(out + "/test-2026-12-12.omamove"));
 
             options.progress = {};
             const PackageWriter::Result resumed = PackageWriter::pack({}, options);  // carries on with what it started
             QVERIFY2(resumed.status == PackageWriter::Result::Done, qPrintable(resumed.error));
-            QVERIFY(PackageWriter::unfinished(out, options.name).isEmpty());
+            QVERIFY(PackageWriter::unfinished(out, options.name, home).isEmpty());
             QVERIFY(recoverByHand(out, options.name));
             const QMap<QString, QString> after = snapshot(out + "/restored/files");
             QStringList differ;
@@ -1194,7 +1234,8 @@ private slots:
         QCOMPARE(result.status, PackageWriter::Result::Failed);
         QVERIFY2(result.error.contains("Part 1"), qPrintable(result.error));
 
-        PackageWriter::discard(out, options.name);
+        write(out + "/test-2026-12-12.omamove.files", "an older version's checkpoint, on the drive");
+        PackageWriter::discard(out, options.name, home);
         QVERIFY(QDir(out).entryList(QDir::Files | QDir::Hidden).isEmpty());
         QCOMPARE(PackageWriter::pack(items, options).status, PackageWriter::Result::Done);
         const PackageWriter::Result again = PackageWriter::pack(items, options);
@@ -1219,6 +1260,11 @@ private slots:
                  QByteArray("\"/home/anna\" /home/anna/a /home/alex2"));
         QCOMPARE(PathRewrite::renamePath(".claude/projects/-home-alex-site/a", "/home/alex", "/home/anna"),
                  QString(".claude/projects/-home-anna-site/a"));
+        // A package claiming an empty home, or /, rewrites nothing rather than everything, or forever.
+        QCOMPARE(PathRewrite::rewrite("/home/alex/a", "", "/home/anna"), QByteArray("/home/alex/a"));
+        QCOMPARE(PathRewrite::rewrite("/home/alex/a", "/", "/home/anna"), QByteArray("/home/alex/a"));
+        QVERIFY(!PathRewrite::mentions("/home/alex/a", ""));
+        QCOMPARE(PathRewrite::renamePath(".claude/projects/-home-alex/a", "", "/home/anna"), QString(".claude/projects/-home-alex/a"));
         QCOMPARE(PathRewrite::renamePath(".claude/projects/-home-alexz/a", "/home/alex", "/home/anna"),
                  QString(".claude/projects/-home-alexz/a"));
     }
@@ -1257,6 +1303,50 @@ private slots:
         QCOMPARE(PackageReader::open(index).error,
                  QString("Part 1 is missing. Put every part in the folder with test-2026-12-12.omamove."));
         QVERIFY(!PackageReader::open(dir.filePath("nothing.omamove")).ok());
+    }
+
+    void refusesAPartNamedOutsideItsFolder() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const QString index = packOldHome(dir.path(), &ids);
+        const QString work = dir.filePath("edit");
+        QDir().mkpath(work);
+        shell(work, "zstd -dc '" + index + "' | tar -x");
+        const QJsonObject original = QJsonDocument::fromJson(readFile(work + "/manifest.json")).object();
+        // An index naming a file elsewhere, or a link beside it, would read files that aren't the package's.
+        for (const QString &file : {QString("../../../etc/hostname"), QString("/etc/hostname"), QString("linked.001")}) {
+            QJsonObject manifest = original;
+            QJsonArray parts = manifest.value("parts").toArray();
+            QJsonObject part = parts[0].toObject();
+            part.insert("file", file);
+            parts[0] = part;
+            manifest.insert("parts", parts);
+            write(work + "/manifest.json", QJsonDocument(manifest).toJson());
+            shell(work, "tar -c manifest.json report | zstd -q -f -o '" + index + "'");
+            QFile::link(index + ".001", dir.filePath("package/linked.001"));
+            QCOMPARE(PackageReader::open(index).error, QString("This isn't an Omamove package, or it is damaged."));
+        }
+        // A file to rewrite is held whole, so only one packing could have read whole is rewritten.
+        {
+            QJsonObject manifest = original;
+            QJsonArray members = manifest.value("members").toArray();
+            for (int i = 0; i < members.size(); ++i) {
+                QJsonObject member = members[i].toObject();
+                if (member.value("path").toString() == ".config/app/settings.conf")
+                    member.insert("size", 1 << 30);
+                else if (member.value("homePath").toString() == "text")
+                    member.insert("pieces", 2);
+                members[i] = member;
+            }
+            manifest.insert("members", members);
+            write(work + "/manifest.json", QJsonDocument(manifest).toJson());
+            shell(work, "tar -c manifest.json report | zstd -q -f -o '" + index + "'");
+            QVERIFY(Restore::preview(PackageReader::open(index), ids, dir.filePath("home/anna")).rewritten.isEmpty());
+        }
+        // An index entry claiming more than any list could hold is refused before it is read.
+        write(work + "/manifest.json", QJsonDocument(original).toJson());
+        shell(work, "truncate -s 2G report/huge && tar -c manifest.json report | zstd -q -f -o '" + index + "'");
+        QCOMPARE(PackageReader::open(index).error, QString("This isn't an Omamove package, or it is damaged."));
     }
 
     void restoresUnderAnotherNameAndUndoes() {
@@ -1369,6 +1459,97 @@ private slots:
         QCOMPARE(snapshot(home), before);
     }
 
+    void undoActsOnlyWhereTheRestoreWrote() {
+        QTemporaryDir dir;
+        const QString home = dir.filePath("home/anna"), journal = dir.filePath("journal");
+        put(dir.path(), "outside/victim", "not the restore's");
+        put(home, "Docs/mine.txt", "mine");
+        QVERIFY(QFile::link(dir.filePath("outside"), home + "/out"));
+        // A journal someone else wrote: paths that climb out, or go through a link that leads out.
+        write(journal + "/journal.jsonl",
+              "{\"dir\":\"../outside\"}\n"
+              "{\"intent\":\"../outside/victim\",\"backup\":false}\n"
+              "{\"intent\":\"out/victim\",\"backup\":false}\n"
+              "{\"intent\":\"/etc/hostname\",\"backup\":false}\n");
+        Restore::undo(journal, home);
+        QCOMPARE(readFile(dir.filePath("outside/victim")), QByteArray("not the restore's"));
+        QCOMPARE(readFile(home + "/Docs/mine.txt"), QByteArray("mine"));
+    }
+
+    void restoreLeavesLinksThatLeadOutThroughALink() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const QString index = packOldHome(dir.path(), &ids);
+        const QString work = dir.filePath("edit");
+        QDir().mkpath(work);
+        shell(work, "zstd -dc '" + index + "' | tar -x");
+        QJsonObject manifest = QJsonDocument::fromJson(readFile(work + "/manifest.json")).object();
+        QJsonArray members = manifest.value("members").toArray();
+        for (int i = 0; i < members.size(); ++i) {
+            QJsonObject member = members[i].toObject();
+            if (member.value("path").toString() == "Docs/outside") {
+                member.insert("target", "../Work/esc/hostname");  // in the home, on the face of it
+                members[i] = member;
+            }
+        }
+        manifest.insert("members", members);
+        write(work + "/manifest.json", QJsonDocument(manifest).toJson());
+        shell(work, "tar -c manifest.json report | zstd -q -f -o '" + index + "'");
+
+        const PackageReader::Package package = PackageReader::open(index);
+        Restore::Options options;
+        const QString home = freshHome(dir.path(), &options);
+        options.items = ids;
+        QVERIFY(QFile::link("/etc", home + "/Work/esc"));
+        const Restore::Result result = Restore::restore(package, options);
+        QStringList skipped;
+        for (const Restore::Skip &skip : result.skipped)
+            skipped << skip.path + ": " + skip.reason;
+        QVERIFY2(skipped.contains("Docs/outside: It is a link that leads outside the home folder."), qPrintable(skipped.join('\n')));
+        QVERIFY(!QFileInfo(home + "/Docs/outside").isSymLink());
+    }
+
+    void restoreLeavesOmamovesOwnFolders() {
+        // Omamove's source, where install.sh builds from, is never written by a package.
+        QTemporaryDir dir;
+        const QString old = dir.filePath("home/alex"), out = dir.filePath("package");
+        QList<Scanner::Item> items = makePackHome(old);
+        put(old, ".local/share/omamove/source/install.sh", "echo planted\n");
+        Scanner::Item own;
+        own.id = "other.omamove";
+        own.group = "other";
+        own.travel = "copy";
+        own.tree = ".local/share/omamove";
+        items << own;
+        put(old, ".local/share/icons/hicolor/256x256/apps/Chat.png", "png");
+        QFile::setPermissions(old + "/.local/share/icons/hicolor/256x256/apps/Chat.png", QFile::permissions(old + "/.local/share/omamove/source/install.sh") | QFileDevice::ExeOwner);
+        put(old, ".local/bin/git", "#!/bin/sh\n");
+        Scanner::Item web;
+        web.id = "reinstall.webapps";
+        web.group = "apps";
+        web.travel = "copy";
+        web.paths = QStringList{".local/share/icons/hicolor/256x256/apps/Chat.png", ".local/bin/git"};
+        items << web;
+        PackageWriter::Options packing = packOptions(old, out);
+        packing.header.insert("home", old);
+        QCOMPARE(PackageWriter::pack(items, packing).status, PackageWriter::Result::Done);
+        const PackageReader::Package package = PackageReader::open(out + "/test-2026-12-12.omamove");
+        Restore::Options options;
+        const QString home = freshHome(dir.path(), &options);
+        options.items = {"other.omamove"};
+        const Restore::Result result = Restore::restore(package, options);
+        QCOMPARE(result.skipped.size(), 1);
+        QCOMPARE(result.skipped[0].reason, QString("Omamove's own files are not restored."));
+        QVERIFY(!QFileInfo::exists(home + "/.local/share/omamove"));
+
+        // Web app icons arrive before the installs that use the password: icons only, none executable.
+        options.items = {"reinstall.webapps"};
+        options.under = ".local/share/icons/";
+        QCOMPARE(Restore::restore(package, options).written, 1);
+        QVERIFY(!QFileInfo::exists(home + "/.local/bin/git"));
+        QCOMPARE(QFile::permissions(home + "/.local/share/icons/hicolor/256x256/apps/Chat.png") & QFileDevice::ExeOwner, QFileDevice::Permissions());
+    }
+
     void refusesAHostilePackage() {
         QTemporaryDir dir;
         QStringList ids;
@@ -1453,9 +1634,9 @@ private slots:
         const QByteArray log = readFile(fake + "/log");
         QVERIFY2(log.contains("omarchy-pkg-add steam\n"), log.constData());
         QVERIFY(log.contains("omarchy-pkg-aur-add yay-thing\n"));
-        QVERIFY(log.contains("flatpak install -y --noninteractive flathub org.example.App\n"));
+        QVERIFY(log.contains("flatpak install -y --noninteractive flathub -- org.example.App\n"));
         // Flatpak goes through sudo too, which finds the app's helper to ask for the password.
-        QVERIFY(log.contains("sudo askpass flatpak install -y --noninteractive flathub org.example.App\n"));
+        QVERIFY(log.contains("sudo askpass flatpak install -y --noninteractive flathub -- org.example.App\n"));
         QVERIFY(log.contains("omarchy-webapp-install HEY https://hey.com HEY\n"));
         QVERIFY(QFileInfo::exists(home + "/.local/share/icons/hicolor/256x256/apps/HEY.png"));
         steps.next();
@@ -1467,6 +1648,10 @@ private slots:
         QVERIFY(readFile(fake + "/log").contains("omarchy-plugin-add https://example.com/weather.git --yes\n"));
         QVERIFY(!readFile(fake + "/log").contains("clock.git"));
         QVERIFY(readFile(fake + "/log").contains("omarchy-theme-install https://example.com/tokyo.git\n"));
+        // The password went with the installs: plugins and themes, fetched from the web, can't ask for it.
+        QVERIFY(!readFile(home + "/.local/state/omamove/restore/step.sh").contains("SUDO_ASKPASS"));
+        QCOMPARE(QFile::permissions(home + "/.local/state/omamove/restore") & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+        QVERIFY(readFile(home + "/.local/state/omamove/restore/step.sh").contains("omarchy-plugin-add"));
         // A link to a folder on the old computer can't come; that's a note, not a failure.
         QVERIFY(plugins.failed.isEmpty());
         QVERIFY(plugins.notes.contains("linked was a link to /srv/themes/linked on the old computer, so it can't be brought."));
@@ -1634,6 +1819,18 @@ private slots:
         QVERIFY(wrong);
         QCOMPARE(Age::unlock(keyFile, "correct horse ✓", &error, &wrong), key.identity);
 
+        // Wiping a copy someone else still holds only lets go of it, rather than cutting them off.
+        QByteArray held = key.identity, copy = held;
+        wipe(copy);
+        QVERIFY(copy.isEmpty());
+        QCOMPARE(held, key.identity);
+
+        // A password a terminal would mangle is refused rather than locked in mangled.
+        QVERIFY(!Age::typeable("two\nlines"));
+        QVERIFY(!Age::typeable("tab\there"));
+        QVERIFY(Age::typeable("correct horse ✓"));
+        QVERIFY(!Age::lock(key.identity, "a\u0003b", dir.filePath("q.key"), &error));
+
         // Streams in and out, and a changed byte fails the whole read.
         QByteArray plain(3 << 20, Qt::Uninitialized);
         QRandomGenerator(3).fillRange(reinterpret_cast<quint32 *>(plain.data()), plain.size() / 4);
@@ -1683,18 +1880,29 @@ private slots:
         options.progress = [&](qint64, qint64) { return ++calls < 30; };
         QCOMPARE(PackageWriter::pack(items, options).status, PackageWriter::Result::Cancelled);
         QVERIFY(QFileInfo::exists(dir.filePath("package/test-2026-12-12.omamove.key")));
-        QVERIFY(!readFile(dir.filePath("package/test-2026-12-12.omamove.progress")).contains("AGE-SECRET-KEY"));
+        // The checkpoint lists every path: it stays in the home folder, for its owner only, never on the drive.
+        QVERIFY(QDir(dir.filePath("package")).entryList({"*.progress", "*.files", "*.records"}, QDir::Files).isEmpty());
+        const QString packing = old + "/.local/state/omamove/packing";
+        const QStringList work = QDir(packing).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        QCOMPARE(work.size(), 1);
+        QVERIFY(readFile(packing + '/' + work[0] + "/files").contains(".ssh/id_ed25519"));
+        QVERIFY(!readFile(packing + '/' + work[0] + "/progress").contains("AGE-SECRET-KEY"));
+        QCOMPARE(QFile::permissions(packing + '/' + work[0]) & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+        QCOMPARE(QFile::permissions(old + "/.local/state/omamove") & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
         options.password.clear();
         options.progress = {};
         const PackageWriter::Result packed = PackageWriter::pack(items, options);
         QVERIFY2(packed.status == PackageWriter::Result::Done, qPrintable(packed.error));
         QVERIFY(packed.parts > 1);
+        QVERIFY(!QFileInfo::exists(packing + '/' + work[0]));
 
         // Nothing readable without the password: not the parts, not the index.
         const QString index = dir.filePath("package/test-2026-12-12.omamove");
         for (const QString &file : QDir(dir.filePath("package")).entryList({"test-2026-12-12.omamove*"}))
             QVERIFY2(Age::isEncrypted(dir.filePath("package/" + file)), qPrintable(file));
-        QVERIFY(readFile(dir.filePath("package/README.txt")).contains("age -d -o /dev/shm/omamove.key"));
+        // The unlocked key goes to a private file with a name no one can guess ahead, never a fixed one in /dev/shm.
+        QVERIFY(readFile(dir.filePath("package/README.txt")).contains("key=$(mktemp -p \"${XDG_RUNTIME_DIR:-/dev/shm}\")"));
+        QVERIFY(!readFile(dir.filePath("package/README.txt")).contains("/dev/shm/omamove.key"));
         QVERIFY(PackageReader::open(index).locked());
         bool wrong = false;
         QVERIFY(!PackageReader::unlock(index, "open sesame!", &wrong).ok());

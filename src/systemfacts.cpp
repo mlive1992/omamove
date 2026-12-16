@@ -1,11 +1,14 @@
 #include "systemfacts.h"
 
+#include "pathsafety.h"
+
 #include <algorithm>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonObject>
 #include <QProcess>
+#include <QUrl>
 #include <QRegularExpression>
 #include <QHash>
 #include <QStandardPaths>
@@ -44,8 +47,16 @@ QString originUrl(const QString &folder)
         const QString line = QString::fromUtf8(config.readLine()).trimmed();
         if (line.startsWith('['))
             inOrigin = line == QLatin1String("[remote \"origin\"]");
-        else if (inOrigin && line.startsWith(QLatin1String("url")) && line.contains('='))
-            return line.section('=', 1).trimmed();
+        else if (inOrigin && line.startsWith(QLatin1String("url")) && line.contains('=')) {
+            // A token in the address (https://user:token@host) would travel in the clear, in the
+            // package's list; ssh keeps its user, which isn't a secret, and loses only a password.
+            QUrl url(line.section('=', 1).trimmed());
+            if (url.scheme() == QLatin1String("ssh"))
+                url.setPassword({});
+            else if (url.isValid() && !url.scheme().isEmpty())
+                url.setUserInfo({});
+            return url.isValid() && !url.scheme().isEmpty() ? url.toString() : line.section('=', 1).trimmed();
+        }
     }
     return {};
 }
@@ -181,7 +192,7 @@ QList<WebApp> webApps(const QString &home)
         WebApp app{keys.value("Name"), exec.at(1), keys.value("Icon"), {}};
         const QString iconFile = QStringLiteral(".local/share/icons/hicolor/256x256/apps/") + app.icon + ".png";
         if (QFileInfo(app.icon).isAbsolute())
-            app.iconFile = QDir(home).relativeFilePath(app.icon);
+            app.iconFile = PathSafety::relativeBelowHome(app.icon, home);  // empty for one outside the home folder
         else if (QFileInfo::exists(home + '/' + iconFile))
             app.iconFile = iconFile;
         out << app;

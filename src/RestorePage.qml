@@ -53,7 +53,7 @@ Item {
         qsTr("A snapshot lets you roll the app installs back from the boot menu. It's taken with Omarchy's own command."),
         qsTr("Missing apps are installed with Omarchy's own commands, in the background. Apps already here are left as they are."),
         qsTr("Plugins run as unsandboxed code inside the Omarchy shell, so only the ones you tick are added: tick those you trust, and review their code before you switch them on. Themes from git are added with Omarchy's own command, and ones made by hand are copied from the package."),
-        qsTr("Settings take effect as they're written. If Hyprland or the shell report new errors afterwards, you can take this step back."),
+        qsTr("Settings take effect as they're written: Hyprland reloads them, and switching on the theme runs your Omarchy hooks, so restore settings only from a package you trust. If Hyprland or the shell report new errors afterwards, you can take this step back."),
         qsTr("Your files are copied into your home folder and each one is checked. A file that's already here is kept and listed."),
         qsTr("Keys, tokens and passwords, from an encrypted package only."),
         ""]

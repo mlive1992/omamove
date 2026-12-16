@@ -50,9 +50,9 @@ struct Result {
 Result pack(const QList<Scanner::Item> &items, const Options &options);
 
 // The item ids an unfinished package in folder was packing, or empty.
-QStringList unfinished(const QString &folder, const QString &name);
+QStringList unfinished(const QString &folder, const QString &name, const QString &home);
 // Removes an unfinished package's parts and checkpoint, to start again.
-void discard(const QString &folder, const QString &name);
+void discard(const QString &folder, const QString &name, const QString &home);
 
 bool hasRoomFor(const QString &folder, qint64 bytes);
 // Bytes per second for a short synced write in folder, or 0 if it can't write there.

@@ -80,7 +80,7 @@ public:
     Step step() const { return m_step; }
     bool running() const { return m_running; }
     Outcome outcome(Step step) const { return m_outcomes.value(step); }
-    PackageReader::Package package() const { return m_package; }
+    const PackageReader::Package &package() const { return m_package; }
     QStringList items() const { return m_items; }
     // The user's ticks for the steps still to run.
     void setItems(const QStringList &items);
@@ -127,7 +127,7 @@ private:
     void save() const;
     void watchState();
     bool openPackage(QString *error);
-    Outcome restoreGroups(const QStringList &groups, const QString &journal);
+    Outcome restoreGroups(const QStringList &groups, const QString &journal, const QString &under = {});
     QString journal(const QString &name) const;
 
     Outcome check();

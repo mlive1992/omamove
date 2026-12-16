@@ -42,7 +42,11 @@ a snapshot first and an undo afterwards.
 - **Carries on after a restart.** A restore that is stopped, or needs a log out, opens where it
   left off.
 - **Your password stays in memory.** The sudo password is asked once and kept in memory only:
-  never on disk, on the command line or in the environment. Nothing from a package is ever run.
+  never on disk, on the command line or in the environment. It is forgotten once the apps are
+  installed.
+- **Settings take effect at once.** Omamove never runs a program from a package itself, but
+  restored settings do what they do at login: Hyprland reloads its config, and switching on the
+  theme runs your Omarchy hooks. Restore settings only from a package you made or trust.
 - **Never copied:** the boot menu, snapshots, fingerprints, disk layout and changes to system files in `/etc` belong to the old
   computer. They're written down in the package, to set up again by hand.
 - **Readable without Omamove.** Each package has a `README.txt` with the commands to open it by

@@ -6,6 +6,7 @@
 
 #include "age.h"
 #include "filepicker.h"
+#include "secret.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -288,7 +289,7 @@ void RestoreFlow::unlock(const QString &password)
             } else {
                 begin(index, identity);
             }
-            identity.fill(0);
+            wipe(identity);
         }, Qt::QueuedConnection);
     });
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
@@ -320,7 +321,7 @@ void RestoreFlow::giveSudoPassword(const QString &password)
             m_sudoError = tr("That password didn't work. It's the one you use for sudo.");
         emit changed();
     });
-    bytes.fill('\0');
+    wipe(bytes);
 }
 
 void RestoreFlow::next()
