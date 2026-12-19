@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include <QCoreApplication>
+#include <QFile>
 #include <QFileInfo>
 #include <QLocale>
 #include <QJsonArray>
@@ -25,6 +26,52 @@ QByteArray lines(const QStringList &list)
 }
 
 PackModel::PackModel(QObject *parent) : QAbstractListModel(parent) {}
+
+namespace {
+
+QJsonObject readJson(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
+QJsonObject manifest(const QString &home, const QString &folder)
+{
+    return readJson(home + '/' + folder + QStringLiteral("/manifest.json"));
+}
+
+// Each plugin that was on, by the id in its manifest: on the bar, in its section after the
+// widget before it; or switched on elsewhere, as the shell's plugins list has it.
+QJsonArray pluginPlaces(const QString &home, const QList<SystemFacts::Source> &plugins)
+{
+    const QJsonObject shell = readJson(home + QStringLiteral("/.config/omarchy/shell.json"));
+    const QJsonObject layout = shell.value("bar").toObject().value("layout").toObject();
+    QJsonArray placed;
+    for (const SystemFacts::Source &source : plugins) {
+        const QString id = manifest(home, QStringLiteral(".config/omarchy/plugins/") + source.name).value("id").toString();
+        if (id.isEmpty())
+            continue;
+        QJsonObject place{{"folder", source.name}, {"id", id}};
+        bool on = false;
+        for (auto section = layout.begin(); section != layout.end() && !on; ++section) {
+            const QJsonArray widgets = section.value().toArray();
+            for (qsizetype i = 0; i < widgets.size() && !on; ++i)
+                if (widgets[i].toObject().value("id").toString() == id) {
+                    on = true;
+                    place.insert("section", section.key());
+                    if (i > 0)
+                        place.insert("after", widgets[i - 1].toObject().value("id").toString());
+                }
+        }
+        for (const QJsonValue &enabled : shell.value("plugins").toArray())
+            on = on || enabled.toObject().value("id").toString() == id;
+        if (on)
+            placed.append(place);
+    }
+    return placed;
+}
+
+}  // namespace
 
 void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject &catalogue,
                             const SystemFacts::Lists &lists, const QString &noted, const QString &home)
@@ -83,7 +130,10 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
         QJsonArray listed;
         for (const SystemFacts::Source &source : sources) {
             if (source.kind != QLatin1String("hand-made")) {
-                listed.append(QJsonObject{{"name", source.name}, {"kind", source.kind}, {"url", source.url}, {"target", source.target}});
+                QJsonObject entry{{"name", source.name}, {"kind", source.kind}, {"url", source.url}, {"target", source.target}};
+                if (const QString about = manifest(home, folder + '/' + source.name).value("description").toString(); !about.isEmpty())
+                    entry.insert("description", about);
+                listed.append(entry);
                 continue;
             }
             Scanner::Item item;
@@ -118,10 +168,15 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
         QJsonObject app{{"package", package}, {"system", lists.system.contains(package)}};
         if (lists.names.contains(package))
             app.insert("name", lists.names.value(package));
+        if (lists.descriptions.contains(package))
+            app.insert("description", lists.descriptions.value(package));
         apps.append(app);
     }
     if (!apps.isEmpty())
         m_always << qMakePair(QStringLiteral("apps.json"), QJsonDocument(apps).toJson());
+    // Where each plugin was on, so the restore can switch it back on there.
+    if (const QJsonArray placed = pluginPlaces(home, lists.plugins); !placed.isEmpty())
+        m_always << qMakePair(QStringLiteral("bar.json"), QJsonDocument(placed).toJson());
 
     // Rows: each group in the catalogue's order, then its apps and items.
     QList<Row> rows;

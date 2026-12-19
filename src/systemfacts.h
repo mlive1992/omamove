@@ -30,6 +30,7 @@ struct WebApp {
 struct Lists {
     QStringList repo, aur, flatpak;
     QHash<QString, QString> names;  // package or Flatpak id to its app launcher name; tools have none
+    QHash<QString, QString> descriptions;  // package to pacman's one-line description of it
     // Packages held back on restore: kernels, firmware, microcode, drivers, fonts and libraries.
     QSet<QString> system;
     QList<WebApp> webApps;
@@ -41,6 +42,8 @@ QSet<QString> omarchyPackages(const QString &omarchyPath);
 // One package per line, as pacman -Qq prints them, minus the given ones.
 QStringList packagesBeyond(const QString &listing, const QSet<QString> &omarchy);
 QList<Source> sources(const QString &home, const QString &folder);
+// Each package's description, from what pacman -Qi prints.
+QHash<QString, QString> descriptions(const QString &listing);
 QList<WebApp> webApps(const QString &home);
 // The launcher name of each package that has one, from its .desktop file in /usr/share/applications.
 // Each package's app-launcher name, for those that have one; and, in system, the packages

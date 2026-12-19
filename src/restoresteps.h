@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <QJsonObject>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -34,6 +35,7 @@ public:
         QString detail;
         QString parent;  // the tools:<source> row a command-line tool sits under
         Step step;
+        QString about = {};  // what the package says it is, for the row's tip
     };
     // Every choice the package offers, apps by their launcher names (§ apps.json); a package
     // made before those were recorded shows all its packages as command-line tools.
@@ -104,6 +106,7 @@ public:
     // On to the next step, once the current one finished well.
     void next();
     // Past a snapshot that failed, after the user was warned app installs then can't be rolled back.
+    void passOver();
     void skipSnapshot();
     // Goes on from a Check that found this computer in use, at the user's word.
     void restoreAnyway();
@@ -138,6 +141,8 @@ private:
     Outcome appsResult();
     QString pluginsThemesScript(Outcome *outcome);
     Outcome pluginsThemesResult();
+    void switchOnPlugins(Outcome *o) const;
+    void reportProgress(qint64 done, qint64 total);
     Outcome settings();
 
     Config m_config;
@@ -154,4 +159,5 @@ private:
     std::atomic_bool m_skip = false;
     qint64 m_pid = 0;  // the running background script, a process group of its own
     Askpass::Server m_askpass;
+    QElapsedTimer m_progressClock;  // worker thread only
 };

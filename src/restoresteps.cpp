@@ -6,6 +6,7 @@
 #include "systemfacts.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QFile>
 #include <QFileInfo>
@@ -494,6 +495,17 @@ void RestoreSteps::next()
     save();
 }
 
+// A step with nothing ticked has nothing to run: it's done, and the restore goes on.
+void RestoreSteps::passOver()
+{
+    if (m_running || m_step < Apps || m_step > Secrets || m_outcomes.value(m_step).finished)
+        return;
+    m_outcomes.insert(m_step, Outcome{true, true, {}, {tr("Nothing was ticked, so nothing was done.")}, {}, {}, false, {}, 0});
+    save();
+    emit stepFinished(m_step);
+    next();
+}
+
 void RestoreSteps::skipSnapshot()
 {
     Outcome &o = m_outcomes[Snapshot];
@@ -526,6 +538,16 @@ void RestoreSteps::restoreAnyway()
     next();
 }
 
+// Called from the worker for each file: the window hears at most twenty times a second, and
+// at the end. Thousands of updates queued at once kept it from answering.
+void RestoreSteps::reportProgress(qint64 done, qint64 total)
+{
+    if (done < total && m_progressClock.isValid() && m_progressClock.elapsed() < 50)
+        return;
+    m_progressClock.start();
+    QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
+}
+
 RestoreSteps::Outcome RestoreSteps::check()
 {
     Outcome o;
@@ -535,7 +557,7 @@ RestoreSteps::Outcome RestoreSteps::check()
         return o;
     }
     o.error = PackageReader::verify(m_package, [this](qint64 done, qint64 total) {
-        QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
+        reportProgress(done, total);
         return true;
     });
     if (!o.error.isEmpty())
@@ -609,7 +631,7 @@ RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, con
     options.items = ids;
     options.under = under;
     options.progress = [this](qint64 done, qint64 total) {
-        QMetaObject::invokeMethod(this, [this, done, total] { emit progress(done, total); }, Qt::QueuedConnection);
+        reportProgress(done, total);
         return !m_skip;
     };
     options.itemDone = [this](const QString &item) {
@@ -704,7 +726,7 @@ namespace {
 // What apps.json says: launcher names, and which packages are system ones (kernels, drivers,
 // fonts, libraries). A package packed before that was recorded offers all of its packages.
 struct AppsInfo {
-    QHash<QString, QString> names;
+    QHash<QString, QString> names, descriptions;
     QSet<QString> system;
     bool isSystem(const QString &package) const { return system.contains(package); }
 };
@@ -718,6 +740,8 @@ AppsInfo appsInfo(const PackageReader::Package &package)
             info.names.insert(name, app.value("name").toString());
         if (app.value("system").toBool())
             info.system.insert(name);
+        if (!app.value("description").toString().isEmpty())
+            info.descriptions.insert(name, app.value("description").toString());
     }
     return info;
 }
@@ -765,9 +789,9 @@ QList<RestoreSteps::Choice> RestoreSteps::installChoices(const PackageReader::Pa
         for (const QString &name : reportLines(package, QLatin1String(file))) {
             // A Flatpak is always an app; without its name, its id says which.
             if (names.contains(name) || QLatin1String(source) == QLatin1String("flatpak"))
-                apps << Choice{QStringLiteral("app:") + name, names.value(name, name), QLatin1String(detail), {}, Apps};
+                apps << Choice{QStringLiteral("app:") + name, names.value(name, name), QLatin1String(detail), {}, Apps, info.descriptions.value(name)};
             else if (!info.isSystem(name))
-                these << Choice{QStringLiteral("app:") + name, name, {}, parent, Apps};
+                these << Choice{QStringLiteral("app:") + name, name, {}, parent, Apps, info.descriptions.value(name)};
         }
         if (!these.isEmpty())
             tools << Choice{parent, tr("Command-line tools"),
@@ -811,8 +835,12 @@ QString RestoreSteps::appsScript(Outcome *o)
                 o->missingIds << QStringLiteral("app:") + name;
             }
         }
-    if (!repo.isEmpty())
-        script << QStringLiteral("omarchy-pkg-add ") + repo.join(' ');
+    // pacman installs all of them or none: one it refuses (say, a conflict it may not
+    // resolve on its own) would stop the rest, so then each goes on its own.
+    if (repo.size() == 1)
+        script << QStringLiteral("omarchy-pkg-add ") + repo.first();
+    else if (!repo.isEmpty())
+        script << QStringLiteral("omarchy-pkg-add %1 || for name in %1; do omarchy-pkg-add \"$name\" || true; done").arg(repo.join(' '));
     if (m_items.contains(QStringLiteral("reinstall.aur")))
         for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
             if (!installed.contains(name) && m_items.contains(QStringLiteral("app:") + name))
@@ -899,7 +927,7 @@ QString RestoreSteps::pluginsThemesScript(Outcome *o)
 {
     // Plugins run unsandboxed in the shell, so only the ones the user ticked,
     // under Omarchy's warning in the window, are added. --yes stands for that
-    // tick; it adds a plugin without switching it on, which the settings do.
+    // tick; it adds a plugin without switching it on, which switchOnPlugins does.
     // Installing a theme also switches to it, so the one in use is put back after.
     QStringList script{QStringLiteral("before=$(cat \"$HOME/.local/state/omarchy/current/theme.name\" 2>/dev/null)")};
     bool any = false;
@@ -955,7 +983,47 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
     o.error = made.error;
     o.skipped = made.skipped;
     o.written = made.written;
+    switchOnPlugins(&o);
     return o;
+}
+
+// The plugins ticked here go back on as they were on the old computer: on the bar, in
+// their section after the widget before them, or elsewhere. One on already stays put.
+// shortcut: Undo removes a plugin's folder but leaves its entry in the shell's settings,
+// which the shell skips; take it out too if that's ever shown.
+void RestoreSteps::switchOnPlugins(Outcome *o) const
+{
+    const QString pluginsFolder = m_config.home + QStringLiteral("/.config/omarchy/plugins/");
+    QFile shellFile(m_config.home + QStringLiteral("/.config/omarchy/shell.json"));
+    const QByteArray shell = shellFile.open(QIODevice::ReadOnly) ? shellFile.readAll() : QByteArray();
+    const QString widgetId = QStringLiteral("[A-Za-z0-9_][A-Za-z0-9._-]*");
+    const QStringList sections{"left", "centerBegin", "center", "centerEnd", "tray", "right"};
+    bool rescanned = false;
+    for (const QJsonValue &value : reportJson(m_package, QStringLiteral("bar.json"))) {
+        const QJsonObject place = value.toObject();
+        const QString folder = place.value("folder").toString(), id = place.value("id").toString();
+        const QString section = place.value("section").toString(), after = place.value("after").toString();
+        if (!validName(folder) || !fits(id, widgetId) || !QFileInfo::exists(pluginsFolder + folder)
+            || shell.contains(QStringLiteral("\"%1\"").arg(id).toUtf8()))
+            continue;
+        if (!m_items.contains(choiceId(QStringLiteral("plugins"), folder)) && !m_items.contains(QStringLiteral("handmade.plugins.") + folder))
+            continue;
+        if (!rescanned) {
+            output(QStringLiteral("omarchy-shell"), {"shell", "rescanPlugins"});
+            rescanned = true;
+        }
+        QStringList arguments{id};
+        if (sections.contains(section))
+            arguments << QStringLiteral("--section") << section;
+        int code = -1;
+        if (fits(after, widgetId))
+            output(QStringLiteral("omarchy-plugin-enable"), arguments + QStringList{QStringLiteral("--after"), after}, &code);
+        // The widget it followed may not be on this bar; then it goes at the section's end.
+        if (code != 0)
+            output(QStringLiteral("omarchy-plugin-enable"), arguments, &code);
+        if (code != 0)
+            o->notes << tr("%1 was added, but couldn't be switched on. Switch it on with: omarchy plugin enable %1").arg(id);
+    }
 }
 
 RestoreSteps::Outcome RestoreSteps::settings()

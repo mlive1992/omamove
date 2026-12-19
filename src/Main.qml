@@ -220,6 +220,7 @@ ApplicationWindow {
                             { keys: "O", action: qsTr("Open the full report") }]
                 else
                     keys = [{ keys: "Enter", action: qsTr("Run this step, then go on") }].concat(list)
+                        .concat([{ keys: "V", action: qsTr("Say what the selected row is") }])
                         .concat(step <= 3 ? [groups, { keys: "R", action: qsTr("Try what's missing again") }, details] : [])
                         .concat(step === 4 ? [{ keys: "T", action: qsTr("Take these settings back") }] : [])
                         .concat([{ keys: "S", action: qsTr("Skip the rest while it runs") }])

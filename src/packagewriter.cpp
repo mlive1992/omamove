@@ -319,6 +319,8 @@ QJsonObject itemJson(const Scanner::Item &item)
         json.insert("differs", item.differs);
     if (!item.needs.isEmpty())
         json.insert("needs", QJsonArray::fromStringList(item.needs));
+    if (!item.hint.isEmpty())
+        json.insert("hint", item.hint);
     return json;
 }
 

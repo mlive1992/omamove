@@ -8,6 +8,7 @@ import QtQuick.Layouts
 // in the bar along the bottom.
 Item {
     id: page
+    objectName: "restorePage"
 
     // While a package waits for its password, the steps still hold the one before it: nothing of that shows.
     readonly property int step: restore.needsPassword ? 0 : restore.step
@@ -18,19 +19,53 @@ Item {
     // The steps that run Omarchy's commands in the background, with their output under "Show details".
     readonly property bool runsCommands: step === 1 || step === 2 || step === 3
     readonly property bool canSkip: restore.running && step > 0 && step < 7
+    // A step that lists what to restore, with nothing of it ticked, goes straight on.
+    readonly property bool noneTicked: step >= 2 && step <= 6 && !finished && restore.checklist.length > 0
+                                       && !restore.checklist.some(r => r.ticked)
     property int currentRow: 0
     // Command-line tools rows the user opened, by id; their tools show below them.
     property var opened: ({})
     readonly property var shownRows: restore.needsPassword ? [] : restore.checklist.filter(r => !r.parent || page.opened[r.parent])
     // Rows that open to show others: a source's tools, and what's on this computer already.
     readonly property bool hasTools: restore.checklist.some(r => r.group === true)
-    // The list scrolls to keep the keyboard's row in view.
-    onCurrentRowChanged: Qt.callLater(page.showCurrentRow)
+    // The list scrolls to keep the keyboard's row in view. Only for the keys: a click picks a
+    // row already in view, and its tick rebuilds the rows, which until they're laid out each
+    // read as at the top, so the list would jump there.
+    onCurrentRowChanged: {
+        if (page.tipByKey)
+            page.showTip(page.currentRow, true)
+    }
     function showCurrentRow() {
         const row = rows.itemAt(page.currentRow)
         const flick = scroll.contentItem as Flickable
         if (row && flick)
             win.scrollTo(row, flick)
+    }
+    // What a row is, for a name that doesn't say: after resting the pointer on the row, or
+    // with V on the selected row, which it then follows until Esc or V closes it.
+    property int tipRow: -1
+    property bool tipByKey: false
+    readonly property string tipText: tipRow >= 0 && tipRow < shownRows.length ? (shownRows[tipRow].about || "") : ""
+    function showTip(row, byKey) {
+        page.tipRow = row
+        page.tipByKey = byKey && row >= 0
+    }
+    onTipTextChanged: win.previewing = page.tipText !== ""
+    Timer {
+        id: tipTimer
+        property int row: -1
+        interval: 600
+        onTriggered: if (!page.tipByKey) page.showTip(row, false)
+    }
+    Shortcut {
+        sequence: "V"
+        enabled: restore.active && !win.typing && rows.count > 0
+        onActivated: page.showTip(page.tipByKey ? -1 : page.currentRow, true)
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: page.tipText !== ""
+        onActivated: page.showTip(-1, false)
     }
     function setOpened(id, on) {
         const next = Object.assign({}, page.opened)
@@ -48,7 +83,7 @@ Item {
         "",
         qsTr("A snapshot lets you roll the app installs back from the boot menu. It's taken with Omarchy's own command."),
         qsTr("Missing apps are installed with Omarchy's own commands, in the background. Apps already here are left as they are."),
-        qsTr("Plugins run as unsandboxed code inside the Omarchy shell, so only the ones you tick are added: tick those you trust, and review their code before you switch them on. Themes from git are added with Omarchy's own command, and ones made by hand are copied from the package."),
+        qsTr("Plugins run as unsandboxed code inside the Omarchy shell, so only the ones you tick are added, and switched on where they were on your old bar: tick only those you trust. Themes from git are added with Omarchy's own command, and ones made by hand are copied from the package."),
         qsTr("Settings take effect as they're written: Hyprland reloads them, and switching on the theme runs your Omarchy hooks, so restore settings only from a package you trust. If Hyprland or the shell report new errors afterwards, you can take this step back."),
         qsTr("Your files are copied into your home folder and each one is checked. A file that's already here is kept and listed."),
         qsTr("Keys, tokens and passwords, from an encrypted package only."),
@@ -75,6 +110,8 @@ Item {
                 restore.close()
             else
                 logOutQuestion.open()
+        } else if (noneTicked) {
+            restore.passOver()
         } else if (!finished) {
             restore.run()
         } else if (ok) {
@@ -161,17 +198,24 @@ Item {
                 return
             page.currentRow = page.shownRows.findIndex(r => r.id === tools)
             page.setOpened(tools, false)
+            Qt.callLater(page.showCurrentRow)
         }
     }
     Shortcut {
         sequence: "Down"
         enabled: restore.active && rows.count > 0
-        onActivated: page.currentRow = Math.min(rows.count - 1, page.currentRow + 1)
+        onActivated: {
+            page.currentRow = Math.min(rows.count - 1, page.currentRow + 1)
+            Qt.callLater(page.showCurrentRow)
+        }
     }
     Shortcut {
         sequence: "Up"
         enabled: restore.active && rows.count > 0
-        onActivated: page.currentRow = Math.max(0, page.currentRow - 1)
+        onActivated: {
+            page.currentRow = Math.max(0, page.currentRow - 1)
+            Qt.callLater(page.showCurrentRow)
+        }
     }
     onStepChanged: { currentRow = 0; page.details = false; page.opened = {} }
 
@@ -368,6 +412,7 @@ Item {
 
             ScrollView {
                 id: scroll
+                objectName: "restoreScroll"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentWidth: availableWidth
@@ -502,8 +547,10 @@ Item {
                                 // Steps that copy files go item by item: the first unfinished row is the one under way.
                                 readonly property bool byItem: page.step >= 4 && page.step <= 6 && restore.running
                                 readonly property string working: {
+                                    // Read once: each read of a C++ list copies it.
+                                    const done = restore.doneItems
                                     for (const r of restore.checklist)
-                                        if (r.ticked && !restore.doneItems.includes(r.id))
+                                        if (r.ticked && !done.includes(r.id))
                                             return r.id
                                     return ""
                                 }
@@ -527,6 +574,22 @@ Item {
                                     Accessible.checked: row.modelData.ticked === true
                                     Accessible.onToggleAction: restore.setTicked(row.modelData.id, !row.modelData.ticked)
                                     color: chosen ? theme.colors.selection : "transparent"
+                                    // A tip the pointer opened goes once the pointer leaves its row.
+                                    Component.onDestruction: if (!page.tipByKey && page.tipRow === row.index) page.showTip(-1, false)
+                                    HoverHandler {
+                                        enabled: (row.modelData.about || "") !== ""
+                                        onHoveredChanged: {
+                                            if (hovered) {
+                                                tipTimer.row = row.index
+                                                tipTimer.restart()
+                                                return
+                                            }
+                                            if (tipTimer.row === row.index)
+                                                tipTimer.stop()
+                                            if (!page.tipByKey && page.tipRow === row.index)
+                                                page.showTip(-1, false)
+                                        }
+                                    }
 
                                     Rectangle {
                                         visible: row.index > 0
@@ -1052,7 +1115,7 @@ Item {
                 text: restore.needsPassword ? (restore.unlocking ? qsTr("Opening…") : qsTr("Open"))
                     : page.step === 7 ? (restore.undone.putBack !== undefined ? qsTr("Done") : qsTr("Log out to finish"))
                     : restore.sudoChecking ? qsTr("Checking…")
-                    : restore.running ? qsTr("Next: %1").arg(page.titles[page.step + 1])
+                    : restore.running || page.noneTicked ? qsTr("Next: %1").arg(page.titles[page.step + 1])
                     : !page.finished ? page.runLabels[page.step]
                     : page.ok ? (page.step === 0 ? qsTr("Continue to safety snapshot") : qsTr("Next: %1").arg(page.titles[page.step + 1]))
                     : page.step === 0 ? qsTr("Close this package")
@@ -1081,5 +1144,39 @@ Item {
         act: qsTr("Log out")
         tone: theme.accent
         onAccepted: restore.logOut()
+    }
+
+    // The tip, just below its row, or above it where the window ends; like Choose's file preview.
+    Rectangle {
+        id: tip
+        objectName: "rowTip"
+        readonly property Item anchorRow: page.tipText !== "" ? rows.itemAt(page.tipRow) : null
+        // Read so the tip moves with the list as it scrolls.
+        readonly property real scrolled: (scroll.contentItem as Flickable)?.contentY ?? 0
+        readonly property point at: anchorRow && scrolled >= -1e9 ? anchorRow.mapToItem(page, 0, 0) : Qt.point(0, 0)
+        visible: anchorRow !== null
+        z: 2
+        width: anchorRow ? Math.min(tipLabel.implicitWidth + win.textSize * 1.4, anchorRow.width - win.textSize * 2, win.textSize * 48) : 0
+        height: tipLabel.implicitHeight + win.textSize * 1.4
+        x: anchorRow ? at.x + anchorRow.width - width - win.textSize : 0
+        y: !anchorRow ? 0 : at.y + anchorRow.height + height + 2 <= page.height
+           ? at.y + anchorRow.height + 2 : Math.max(0, at.y - height - 2)
+        radius: Math.min(4, theme.radius)
+        color: theme.background
+        border.color: theme.accent
+        Accessible.role: Accessible.ToolTip
+        Accessible.name: page.tipText
+
+        Label {
+            id: tipLabel
+            x: win.textSize * 0.7
+            y: win.textSize * 0.7
+            width: parent.width - win.textSize * 1.4
+            text: page.tipText
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            font.pixelSize: win.smallSize
+            color: theme.foreground
+        }
     }
 }

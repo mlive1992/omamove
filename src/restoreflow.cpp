@@ -97,7 +97,7 @@ RestoreFlow::RestoreFlow(FilePicker *picker, const QString &home, const QString 
     });
     connect(&m_steps, &RestoreSteps::itemDone, this, [this](const QString &item) {
         m_doneItems << item;
-        emit progressChanged();
+        emit doneItemsChanged();
     });
 }
 
@@ -203,6 +203,7 @@ void RestoreFlow::begin(const QString &path, const QByteArray &identity)
     m_present.clear();
     m_presentStep = -1;
     m_sizes.clear();
+    m_paths.clear();
     QString error;
     if (!m_steps.start(path, {}, &error, identity)) {
         m_active = false;
@@ -242,6 +243,7 @@ void RestoreFlow::resume()
 {
     m_present.clear();
     m_sizes.clear();
+    m_paths.clear();
     m_presentStep = -1;
     if (m_active)
         return;
@@ -287,6 +289,7 @@ void RestoreFlow::unlock(const QString &password)
             m_lockedIndex.clear();
             if (m_resuming) {
                 m_sizes.clear();
+                m_paths.clear();
                 m_steps.resume(identity);
                 m_undone.clear();
                 emit changed();
@@ -309,6 +312,7 @@ void RestoreFlow::run()
     m_done = m_total = 0;
     m_doneItems.clear();
     emit progressChanged();
+    emit doneItemsChanged();
     m_steps.run();
     emit changed();
 }
@@ -337,6 +341,15 @@ void RestoreFlow::next()
     if (needsPassword())
         return;
     m_steps.next();
+    emit changed();
+    runIfNothingToChoose();
+}
+
+void RestoreFlow::passOver()
+{
+    if (needsPassword())
+        return;
+    m_steps.passOver();
     emit changed();
     runIfNothingToChoose();
 }
@@ -515,12 +528,36 @@ QVariantList RestoreFlow::outcomes() const
     return list;
 }
 
+// Each item's size and paths, read once from the package's list of files.
+void RestoreFlow::loadMembers() const
+{
+    if (!m_sizes.isEmpty())
+        return;
+    for (const QJsonValue &value : m_steps.package().manifest.value("members").toArray()) {
+        const QJsonObject member = value.toObject();
+        m_sizes[member.value("item").toInt()] += member.value("size").toInteger();
+        m_paths[member.value("item").toInt()] << member.value("path").toString();
+    }
+}
+
 qint64 RestoreFlow::sizeOf(int item) const
 {
-    if (m_sizes.isEmpty())
-        for (const QJsonValue &member : m_steps.package().manifest.value("members").toArray())
-            m_sizes[member.toObject().value("item").toInt()] += member.toObject().value("size").toInteger();
+    loadMembers();
     return m_sizes.value(item);
+}
+
+// A settings row's tip: what the catalogue says it is, then the files it writes.
+QString RestoreFlow::aboutItem(int item, const QString &hint) const
+{
+    loadMembers();
+    const QStringList paths = m_paths.value(item);
+    if (paths.isEmpty())
+        return hint;
+    QString text = hint.isEmpty() ? QString() : hint + QStringLiteral("\n\n");
+    text += tr("Writes:") + QStringLiteral("\n~/") + paths.mid(0, 8).join(QStringLiteral("\n~/"));
+    if (paths.size() > 8)
+        text += QLatin1Char('\n') + tr("and %Ln more", nullptr, int(paths.size() - 8));
+    return text;
 }
 
 QVariantList RestoreFlow::checklist() const
@@ -548,7 +585,7 @@ QVariantList RestoreFlow::checklist() const
                     else
                         rows << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()},
                                             {"detail", tr("plugin from %1").arg(plugin.value("url").toString())}, {"hardware", false},
-                                            {"ticked", ticked.contains(id)}};
+                                            {"ticked", ticked.contains(id)}, {"about", plugin.value("description").toString()}};
                 }
             }
             continue;
@@ -578,7 +615,7 @@ QVariantList RestoreFlow::checklist() const
             partial = some > 0 && some < all;
         }
         rows << QVariantMap{{"id", choice.id}, {"label", choice.label}, {"detail", choice.detail}, {"hardware", false},
-                            {"ticked", on}, {"partial", partial}, {"parent", choice.parent}, {"group", group}};
+                            {"ticked", on}, {"partial", partial}, {"parent", choice.parent}, {"group", group}, {"about", choice.about}};
     }
     if (!here.isEmpty())
         rows << QVariantMap{{"id", hereId}, {"label", tr("Already on this computer")},
@@ -606,7 +643,8 @@ QVariantList RestoreFlow::checklist() const
         }
         rows << QVariantMap{{"id", id}, {"label", app.isEmpty() ? (label.isEmpty() ? id : label) : app},
                             {"detail", detail}, {"hardware", item.value("hardware").toBool()},
-                            {"size", step == RestoreSteps::Personal ? sizeOf(i) : 0}, {"ticked", ticked.contains(id)}};
+                            {"size", step == RestoreSteps::Personal ? sizeOf(i) : 0}, {"ticked", ticked.contains(id)},
+                            {"about", step == RestoreSteps::Personal ? QString() : aboutItem(i, item.value("hint").toString())}};
     }
     return rows;
 }

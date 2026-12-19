@@ -197,13 +197,16 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"omarchy-version", "cat \"$F/version\""},
         {"omarchy-snapshot", "fails && { echo 'No Snapper configs found'; exit \"$(cat \"$F/snapshot-code\" 2>/dev/null || echo 1)\"; }; echo 'Snapshot 1 created'"},
         {"pacman", "case $1 in -Qq) cat \"$F/installed\";; -Slq) cat \"$F/available\";; -Qqe) cat \"$F/explicit\" 2>/dev/null;; -Ql) cat \"$F/files\";; esac"},
-        {"omarchy-pkg-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
+        // All or none, as pacman: a name in fake/refuse stops the whole install.
+        {"omarchy-pkg-add", "fails && exit 1; for p; do grep -qx \"$p\" \"$F/refuse\" 2>/dev/null && exit 1; done; printf '%s\\n' \"$@\" >> \"$F/installed\""},
         {"omarchy-pkg-aur-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
         {"flatpak", "case $1 in list) cat \"$F/flatpaks\" 2>/dev/null;; install) shift 4; printf '%s\\n' \"$@\" >> \"$F/flatpaks\";; esac"},
         {"omarchy-webapp-install", "fails && exit 1; mkdir -p \"$H/.local/share/applications\"; touch \"$H/.local/share/applications/$1.desktop\""},
         {"omarchy-plugin-add", "fails && exit 1; mkdir -p \"$H/.config/omarchy/plugins/$(basename \"$1\" .git)\""},
         {"omarchy-theme-install", "fails && exit 1; mkdir -p \"$H/.config/omarchy/themes/$(basename \"$1\" .git)\""},
         {"omarchy-theme-set", "true"},
+        // Placing a widget after one this bar doesn't have fails.
+        {"omarchy-plugin-enable", "fails && exit 1; [ \"$4\" = --after ] && [ \"$5\" = gone ] && exit 1; true"},
         {"omarchy-icons-set", "[ \"$1\" = arcade ]"},
         {"hyprctl", "[ \"$1\" = reload ] && [ -f \"$F/errors-after\" ] && cp \"$F/errors-after\" \"$F/errors\"; true"},
         // Checks the config as Hyprland does: its log first, then the result.
@@ -308,13 +311,15 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     }
     options.report = {
         {"packages.txt", "steam\nghost\ngit\nhtop\nlinux-firmware\n"},
-        {"apps.json", R"([{"package":"steam","name":"Steam","system":false},{"package":"ghost","system":false},)"
+        {"apps.json", R"([{"package":"steam","name":"Steam","description":"A store and launcher for games","system":false},{"package":"ghost","system":false},)"
                       R"({"package":"git","system":false},{"package":"htop","system":false},{"package":"linux-firmware","system":true},{"package":"yay-thing","system":false}])"},
         {"aur.txt", "yay-thing\n"},
         {"flatpak.txt", "org.example.App\n"},
         {"webapps.json", R"([{"name":"HEY","url":"https://hey.com","icon":"HEY","iconFile":".local/share/icons/hicolor/256x256/apps/HEY.png"}])"},
         {"plugins.json", R"([{"name":"weather","kind":"git","url":"https://example.com/weather.git"},{"name":"clock","kind":"git","url":"https://example.com/clock.git"}])"},
         {"themes.json", R"([{"name":"tokyo","kind":"git","url":"https://example.com/tokyo.git"},{"name":"linked","kind":"link","target":"/srv/themes/linked"}])"},
+        {"bar.json", R"([{"folder":"weather","id":"acme.weather","section":"right","after":"omarchy.tray"},{"folder":"clock","id":"acme.clock","section":"left"},)"
+                     R"({"folder":"pet","id":"acme.pet","section":"left","after":"gone"},{"folder":"weather","id":"bad id; rm","section":"right"}])"},
     };
     if (PackageWriter::pack(packed, options).status != PackageWriter::Result::Done)
         return {};
@@ -604,6 +609,13 @@ private slots:
         lists.names = {{"vim", "Vim"}};
         lists.system = {"git"};
         lists.themes = {{"mine", "hand-made", "", ""}, {"tokyo", "git", "https://example.com/tokyo", ""}};
+        lists.descriptions = SystemFacts::descriptions("Name            : vim\nVersion         : 9.1\nDescription     : Vi Improved: a text editor\n\n"
+                                                       "Name            : git\nDescription     : None\n");
+        // Two plugins: one on the bar after the tray, one in the folder but not switched on.
+        lists.plugins = {{"weather", "git", "https://example.com/weather.git", ""}, {"off", "git", "https://example.com/off.git", ""}};
+        put(home, ".config/omarchy/plugins/weather/manifest.json", R"({"id":"acme.weather","description":"The weather, in the bar"})");
+        put(home, ".config/omarchy/plugins/off/manifest.json", R"({"id":"acme.off"})");
+        put(home, ".config/omarchy/shell.json", R"({"bar":{"layout":{"right":[{"id":"omarchy.tray"},{"id":"acme.weather"}]}}})");
 
         PackModel model;
         model.setContents(items, Scanner::loadCatalogue(), lists, "notes", home);
@@ -669,6 +681,13 @@ private slots:
         QCOMPARE(apps.size(), 2);  // every package, so the restore knows which give a command
         QCOMPARE(apps.at(0).toObject().value("system").toBool(), true);
         QCOMPARE(apps.at(1).toObject().value("name").toString(), QString("Vim"));
+        QCOMPARE(apps.at(1).toObject().value("description").toString(), QString("Vi Improved: a text editor"));
+        QVERIFY(!apps.at(0).toObject().contains("description"));
+        // Where each plugin was on, and what it says it does, for the restore.
+        QCOMPARE(QJsonDocument::fromJson(report.value("bar.json")).array(),
+                 QJsonArray({QJsonObject{{"folder", "weather"}, {"id", "acme.weather"}, {"section", "right"}, {"after", "omarchy.tray"}}}));
+        QCOMPARE(QJsonDocument::fromJson(report.value("plugins.json")).array().at(0).toObject().value("description").toString(),
+                 QString("The weather, in the bar"));
         for (int row = 0; row < model.rowCount(); ++row)
             QVERIFY(model.data(model.index(row), PackModel::LabelRole).toString() != "Noted, not copied");
     }
@@ -1643,12 +1662,18 @@ private slots:
         QCOMPARE(steps.step(), RestoreSteps::Apps);
 
         // 3: what's missing installs in the background, the password held from step 2; what the repositories lack is listed.
+        // pacman refuses steam, which would stop htop with it, so each is tried on its own.
         QVERIFY(!steps.needsPassword());
+        steps.setItems(steps.items() << "app:htop");
+        write(fake + "/available", "base\ngit\nsteam\nhtop\n");
+        write(fake + "/refuse", "steam\n");
         QVERIFY(runStep(steps));
         const RestoreSteps::Outcome apps = steps.outcome(RestoreSteps::Apps);
-        QCOMPARE(apps.failed, QStringList({"ghost isn't in the package repositories."}));
+        QCOMPARE(apps.failed, QStringList({"ghost isn't in the package repositories.", "steam couldn't be installed."}));
+        QVERIFY(readFile(fake + "/installed").contains("htop\n"));
+        QFile::remove(fake + "/refuse");
         const QByteArray log = readFile(fake + "/log");
-        QVERIFY2(log.contains("omarchy-pkg-add steam\n"), log.constData());
+        QVERIFY2(log.contains("omarchy-pkg-add steam htop\nomarchy-pkg-add steam\nomarchy-pkg-add htop\n"), log.constData());
         QVERIFY(log.contains("omarchy-pkg-aur-add yay-thing\n"));
         QVERIFY(log.contains("flatpak install -y --noninteractive flathub -- org.example.App\n"));
         // Flatpak goes through sudo too, which finds the app's helper to ask for the password.
@@ -1663,6 +1688,9 @@ private slots:
         QVERIFY(!plugins.failed.join('\n').contains("clock") && !plugins.missingIds.contains("plugin:clock"));
         QVERIFY(readFile(fake + "/log").contains("omarchy-plugin-add https://example.com/weather.git --yes\n"));
         QVERIFY(!readFile(fake + "/log").contains("clock.git"));
+        // It goes back on the bar where it was; the unticked one and a name that isn't an id don't.
+        QVERIFY(readFile(fake + "/log").contains("omarchy-shell shell rescanPlugins\nomarchy-plugin-enable acme.weather --section right --after omarchy.tray\n"));
+        QVERIFY(!readFile(fake + "/log").contains("acme.clock") && !readFile(fake + "/log").contains("bad id"));
         QVERIFY(readFile(fake + "/log").contains("omarchy-theme-install https://example.com/tokyo.git\n"));
         // The password went with the installs: plugins and themes, fetched from the web, can't ask for it.
         QVERIFY(!readFile(home + "/.local/state/omamove/restore/step.sh").contains("SUDO_ASKPASS"));
@@ -1708,6 +1736,36 @@ private slots:
         QVERIFY(!QFileInfo::exists(home + "/.config/omarchy/themes/mine"));
         QVERIFY(!QFileInfo::exists(home + "/.local/share/icons/hicolor/256x256/apps/HEY.png"));
         QVERIFY(!QFileInfo::exists(home + "/.local/state/omamove/restore/session.json"));
+        qputenv("PATH", path);
+    }
+
+    void restoreStepWithNothingTickedGoesOn() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        const QString home = dir.filePath("home/anna");
+        QDir().mkpath(home);
+        fakeCommands(dir.path(), home);
+        RestoreSteps steps({home, home + "/.local/state/omamove/restore", dir.filePath("omarchy"), dir.filePath("skel")});
+        QString error;
+        QVERIFY2(steps.start(index, items, &error), qPrintable(error));
+        // Passing over is for a step that lists choices, not the check.
+        steps.passOver();
+        QCOMPARE(steps.step(), RestoreSteps::Check);
+        QVERIFY(runStep(steps));
+        steps.next();
+        QVERIFY(runStep(steps));
+        steps.next();
+        // Apps with nothing ticked: done at once, nothing installed, and on to the next step.
+        steps.setItems({});
+        QSignalSpy finished(&steps, &RestoreSteps::stepFinished);
+        steps.passOver();
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(steps.step(), RestoreSteps::PluginsThemes);
+        QVERIFY(steps.outcome(RestoreSteps::Apps).ok);
+        QCOMPARE(steps.outcome(RestoreSteps::Apps).notes, QStringList("Nothing was ticked, so nothing was done."));
+        QVERIFY(!readFile(dir.filePath("fake/log")).contains("omarchy-pkg-add"));
         qputenv("PATH", path);
     }
 
@@ -2351,6 +2409,41 @@ private slots:
         QTRY_COMPARE(checklist->property("count").toInt(), 8);
         for (int i = 0; i < 4; ++i)
             QTest::keyClick(window, Qt::Key_Up);
+        // In a short window, ticking a row far down leaves the list where it was.
+        {
+            const QSize tall = window->size();
+            window->resize(tall.width(), 330);
+            for (int i = 0; i < 3; ++i)
+                QTest::keyClick(window, Qt::Key_Down);
+            auto *flick = item(window->contentItem(), "restoreScroll")->property("contentItem").value<QQuickItem *>();
+            QTRY_VERIFY(flick->property("contentY").toReal() > 0);
+            QTest::qWait(100);
+            // Scrolled to the end, a click on a row in view ticks it, and the list stays put.
+            flick->setProperty("contentY", flick->property("contentHeight").toReal() - flick->height());
+            QTest::qWait(100);
+            const qreal y = flick->property("contentY").toReal();
+            QQuickItem *htop = nullptr;
+            QMetaObject::invokeMethod(checklist, "itemAt", Q_RETURN_ARG(QQuickItem *, htop), Q_ARG(int, 5));
+            QTest::mouseClick(window, Qt::LeftButton, {}, htop->mapToScene(QPointF(htop->width() / 2, htop->height() / 2)).toPoint());
+            QVERIFY(restore.items().contains("app:htop"));
+            QTest::qWait(100);
+            QCOMPARE(flick->property("contentY").toReal(), y);
+            restore.setTicked("app:htop", false);
+            window->resize(tall);
+            // V says what the selected row is, from what the package wrote down, and V again closes it.
+            for (int i = 0; i < 4; ++i)
+                QTest::keyClick(window, Qt::Key_Up);
+            auto *tip = item(window->contentItem(), "rowTip");
+            QVERIFY(!tip->isVisible());
+            QTest::keyClick(window, Qt::Key_V);
+            QTRY_VERIFY(tip->isVisible());
+            QCOMPARE(tip->childItems().value(0)->property("text").toString(), QString("A store and launcher for games"));
+            shot(window, "r3-apps-tip");
+            QTest::keyClick(window, Qt::Key_V);
+            QTRY_VERIFY(!tip->isVisible());
+            QTest::keyClick(window, Qt::Key_Down);
+            QTest::keyClick(window, Qt::Key_Down);
+        }
         // One tool ticked again leaves its row half-ticked.
         restore.setTicked("app:ghost", true);
         QVERIFY(restore.checklist().value(3).toMap().value("partial").toBool());
@@ -2414,6 +2507,9 @@ private slots:
         restore.setTicked("handmade.plugins.pet", true);
         shot(window, "r3-plugins");
         QTest::keyClick(window, Qt::Key_Return);  // plugins and themes
+        // The plugin made by hand goes back on too; the widget it followed isn't on this bar, so it goes at the end.
+        QTRY_VERIFY_WITH_TIMEOUT(readFile(fake + "/log").contains("omarchy-plugin-enable acme.pet --section left --after gone\n"
+                                                                  "omarchy-plugin-enable acme.pet --section left\n"), 30000);
         // The web app the Apps step just added is here now, but it stays among what was restored.
         QVERIFY(restore.items().contains("webapp:HEY"));
         QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
@@ -2426,6 +2522,10 @@ private slots:
             if (row.toMap().value("id") == "omarchy.monitors")
                 monitorsTicked = row.toMap().value("ticked").toBool();
         QVERIFY(!monitorsTicked);
+        // A settings row's tip lists the files it writes.
+        for (const QVariant &row : restore.checklist())
+            if (row.toMap().value("id") == "omarchy.state")
+                QVERIFY2(row.toMap().value("about").toString() == "Writes:\n~/.local/state/omarchy/settings/font", qPrintable(row.toMap().value("about").toString()));
         // Ticking a file ticks the ones it needs; unticking it leaves them.
         restore.setTicked("omarchy.state", false);
         restore.setTicked("omarchy.monitors", true);
@@ -2442,6 +2542,13 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return);
 
         QVERIFY(restore.checklist().value(0).toMap().value("size").toLongLong() > 700 * 1024);
+        // With nothing ticked the button says it goes on, and does.
+        auto *primary = item(window->contentItem(), "primaryButton");
+        QCOMPARE(primary->property("text").toString(), QString("Copy files"));
+        restore.setTicked("personal:Docs", false);
+        QTRY_COMPARE(primary->property("text").toString(), QString("Next: Secrets"));
+        restore.setTicked("personal:Docs", true);
+        QTRY_COMPARE(primary->property("text").toString(), QString("Copy files"));
         shot(window, "r5-personal");
         put(home, "Docs/run.sh", "mine\n");
         QTest::keyClick(window, Qt::Key_Return);  // personal files

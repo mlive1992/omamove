@@ -200,6 +200,20 @@ QList<WebApp> webApps(const QString &home)
     return out;
 }
 
+QHash<QString, QString> descriptions(const QString &listing)
+{
+    QHash<QString, QString> found;
+    QString name;
+    for (const QString &line : listing.split('\n')) {
+        const QString key = line.section(':', 0, 0).trimmed(), value = line.section(':', 1).trimmed();
+        if (key == QLatin1String("Name"))
+            name = value;
+        else if (key == QLatin1String("Description") && !name.isEmpty() && value != QLatin1String("None"))
+            found.insert(name, value);
+    }
+    return found;
+}
+
 Lists collect(const QString &home)
 {
     Lists lists;
@@ -209,6 +223,7 @@ Lists collect(const QString &home)
     lists.aur = packagesBeyond(run("pacman", {"-Qqem"}), {});
     lists.flatpak = packagesBeyond(run("flatpak", {"list", "--app", "--columns=application"}), {});
     lists.names = launcherNames(lists.repo + lists.aur, &lists.system);
+    lists.descriptions = descriptions(run("pacman", QStringList{"-Qi"} + lists.repo + lists.aur));
     for (const QString &line : run("flatpak", {"list", "--app", "--columns=application,name"}).split('\n', Qt::SkipEmptyParts))
         if (line.contains('\t'))
             lists.names.insert(line.section('\t', 0, 0).trimmed(), line.section('\t', 1).trimmed());

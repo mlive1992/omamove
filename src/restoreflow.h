@@ -41,7 +41,7 @@ class RestoreFlow : public QObject {
     Q_PROPERTY(qint64 done READ done NOTIFY progressChanged)
     Q_PROPERTY(qint64 total READ total NOTIFY progressChanged)
     // The running step's items whose files are all dealt with, for its checklist.
-    Q_PROPERTY(QStringList doneItems READ doneItems NOTIFY progressChanged)
+    Q_PROPERTY(QStringList doneItems READ doneItems NOTIFY doneItemsChanged)
 
 public:
     // home and omarchyPath default to this user's and $OMARCHY_PATH; tests pass their own.
@@ -83,6 +83,7 @@ public:
     // Checks the password with sudo, then runs the step that needed it.
     Q_INVOKABLE void giveSudoPassword(const QString &password);
     Q_INVOKABLE void next();
+    Q_INVOKABLE void passOver();                   // a step with nothing ticked
     Q_INVOKABLE void skipSnapshot();
     Q_INVOKABLE void restoreAnyway();
     Q_INVOKABLE void retryMissing();               // what the Apps or Plugins & themes step couldn't add
@@ -97,12 +98,15 @@ public:
 signals:
     void changed();
     void progressChanged();
+    void doneItemsChanged();
     void logChanged();
 
 private:
     void begin(const QString &path, const QByteArray &identity);
     void runIfNothingToChoose();
-    qint64 sizeOf(int item) const;                 // what the package holds for its item, in bytes
+    qint64 sizeOf(int item) const;
+    QString aboutItem(int item, const QString &hint) const;
+    void loadMembers() const;                 // what the package holds for its item, in bytes
 
     QPointer<FilePicker> m_picker;
     QString m_state;
@@ -111,6 +115,7 @@ private:
     QString m_openError;
     QVariantMap m_undone;
     mutable QHash<int, qint64> m_sizes;            // by item, added up once for each package
+    mutable QHash<int, QStringList> m_paths;       // by item, the files it writes
     QString m_lockedIndex;  // waiting for its password
     bool m_resuming = false, m_unlocking = false;
     QString m_passwordError;
