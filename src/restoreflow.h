@@ -87,6 +87,7 @@ public:
     Q_INVOKABLE void skipSnapshot();
     Q_INVOKABLE void restoreAnyway();
     Q_INVOKABLE void retryMissing();               // what the Apps or Plugins & themes step couldn't add
+    Q_INVOKABLE void installInstead(const QString &instead, const QString &name);  // a replacement the user picked
     Q_INVOKABLE void revertSettings();
     Q_INVOKABLE void setTicked(const QString &id, bool ticked);
     Q_INVOKABLE void undo();

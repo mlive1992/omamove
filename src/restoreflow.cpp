@@ -354,6 +354,16 @@ void RestoreFlow::passOver()
     runIfNothingToChoose();
 }
 
+void RestoreFlow::installInstead(const QString &instead, const QString &name)
+{
+    if (needsPassword() || !m_steps.pickReplacement(instead, name))
+        return;
+    if (needsSudo())
+        emit changed();
+    else
+        run();
+}
+
 void RestoreFlow::retryMissing()
 {
     if (needsPassword())
@@ -522,7 +532,10 @@ QVariantList RestoreFlow::outcomes() const
             skipped << skip.path + QStringLiteral(": ") + skip.reason;
             kept += skip.reason == Restore::keptReason();
         }
-        list << QVariantMap{{"finished", o.finished}, {"ok", o.ok}, {"error", o.error}, {"notes", o.notes},
+        QVariantList replacements;
+        for (const RestoreSteps::Replacement &r : o.replacements)
+            replacements << QVariantMap{{"instead", r.instead}, {"name", r.name}, {"version", r.version}, {"had", r.had}, {"outOfDate", r.outOfDate}};
+        list << QVariantMap{{"replacements", replacements}, {"finished", o.finished}, {"ok", o.ok}, {"error", o.error}, {"notes", o.notes},
                             {"failed", o.failed}, {"missingIds", o.missingIds}, {"inUse", o.inUse}, {"skipped", skipped}, {"kept", kept}, {"written", o.written}};
     }
     return list;

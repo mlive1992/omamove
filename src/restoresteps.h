@@ -54,6 +54,14 @@ public:
         QString helper = {};  // the program sudo runs for the password: this app, by default
     };
 
+    // An AUR package that says it can stand in for one the AUR doesn't have by name.
+    struct Replacement {
+        QString instead;  // the package the old computer had
+        QString name, version;
+        QString had = {};        // the old computer's version, when this one is older than it
+        bool outOfDate = false;  // marked so in the AUR
+    };
+
     // How a step went, all of it translated.
     struct Outcome {
         bool finished = false;
@@ -65,6 +73,7 @@ public:
         bool inUse = false;   // Check: this computer already has files of its own; the user may go on
         QList<Restore::Skip> skipped;  // files left as they were
         int written = 0;
+        QList<Replacement> replacements = {};  // Apps: the user picks one, or none
     };
 
     explicit RestoreSteps(const Config &config, QObject *parent = nullptr);
@@ -112,6 +121,8 @@ public:
     void restoreAnyway();
     // Opens Apps or Plugins & themes again when something didn't arrive: run() then tries only that.
     void reopen();
+    // Opens Apps again to install one of its outcome's replacements: run() then installs only that.
+    bool pickReplacement(const QString &instead, const QString &name);
     // Takes back the Settings step, when its settings made errors (listed in its outcome's failed).
     Restore::UndoResult revertSettings();
     // Takes back every file the restore wrote, newest step first, and ends the session.
@@ -137,8 +148,9 @@ private:
 
     Outcome check();
     QString appsScript(Outcome *outcome);
+    QString aurScript(const QSet<QString> &available, QStringList *script, Outcome *outcome);
     void missing(Outcome *o, const QString &failure, const QString &name, const QString &id) const;
-    Outcome appsResult();
+    Outcome appsResult(const Outcome &before);
     QString pluginsThemesScript(Outcome *outcome);
     Outcome pluginsThemesResult();
     void switchOnPlugins(Outcome *o) const;
@@ -149,6 +161,8 @@ private:
     QString m_index;
     QByteArray m_identity;
     QStringList m_items;
+    QMap<QString, QString> m_picks;  // the AUR package the user picked, by the one it replaces
+    QString m_only;                  // the pick to install on its own, for the next run
     PackageReader::Package m_package;
     Step m_step = Check;
     bool m_running = false;

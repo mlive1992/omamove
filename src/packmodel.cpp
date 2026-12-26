@@ -168,8 +168,11 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
         QJsonObject app{{"package", package}, {"system", lists.system.contains(package)}};
         if (lists.names.contains(package))
             app.insert("name", lists.names.value(package));
-        if (lists.descriptions.contains(package))
-            app.insert("description", lists.descriptions.value(package));
+        // The version and website say what the computer had, should the restore not find it by name.
+        const SystemFacts::PackageInfo info = lists.packages.value(package);
+        for (const auto &[key, value] : {std::pair{"version", info.version}, std::pair{"description", info.description}, std::pair{"url", info.url}})
+            if (!value.isEmpty())
+                app.insert(QLatin1String(key), value);
         apps.append(app);
     }
     if (!apps.isEmpty())

@@ -196,7 +196,12 @@ QString fakeCommands(const QString &dir, const QString &home) {
         {"omarchy-launch-floating-terminal-with-presentation", "bash -c \"$*\""},
         {"omarchy-version", "cat \"$F/version\""},
         {"omarchy-snapshot", "fails && { echo 'No Snapper configs found'; exit \"$(cat \"$F/snapshot-code\" 2>/dev/null || echo 1)\"; }; echo 'Snapshot 1 created'"},
-        {"pacman", "case $1 in -Qq) cat \"$F/installed\";; -Slq) cat \"$F/available\";; -Qqe) cat \"$F/explicit\" 2>/dev/null;; -Ql) cat \"$F/files\";; esac"},
+        {"pacman", "case $1 in -Qq) cat \"$F/installed\";; -Slq) cat \"$F/available\";; -Qqe) cat \"$F/explicit\" 2>/dev/null;; -Ql) cat \"$F/files\";; "
+                   // Names the ones no installed package is or provides, and then exits 127.
+                   "-T) shift 2; code=0; for p; do grep -qx \"$p\" \"$F/installed\" \"$F/provided\" 2>/dev/null || { echo \"$p\"; code=127; }; done; exit $code;; esac"},
+        // The AUR: aur holds what it has by name, aur-provides-<name> what says it replaces that one.
+        {"curl", "fails && exit 6; for url; do :; done; case $url in "
+                 "*/info*) cat \"$F/aur\";; */search/*) name=${url##*/}; cat \"$F/aur-provides-${name%%\\?*}\" 2>/dev/null || echo '{\"results\":[]}';; esac"},
         // All or none, as pacman: a name in fake/refuse stops the whole install.
         {"omarchy-pkg-add", "fails && exit 1; for p; do grep -qx \"$p\" \"$F/refuse\" 2>/dev/null && exit 1; done; printf '%s\\n' \"$@\" >> \"$F/installed\""},
         {"omarchy-pkg-aur-add", "fails && exit 1; printf '%s\\n' \"$@\" >> \"$F/installed\""},
@@ -229,6 +234,7 @@ QString fakeCommands(const QString &dir, const QString &home) {
         QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     }
     write(fake + "/version", "4.6.1-1\n");
+    write(fake + "/aur", R"({"type":"multiinfo","results":[{"Name":"yay-thing","Version":"2.0-1","NumVotes":3,"OutOfDate":null}]})");
     write(fake + "/installed", "base\ngit\n");
     write(fake + "/available", "base\ngit\nsteam\n");
     qputenv("PATH", (bin + ':' + qEnvironmentVariable("PATH")).toUtf8());
@@ -312,7 +318,7 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     options.report = {
         {"packages.txt", "steam\nghost\ngit\nhtop\nlinux-firmware\n"},
         {"apps.json", R"([{"package":"steam","name":"Steam","description":"A store and launcher for games","system":false},{"package":"ghost","system":false},)"
-                      R"({"package":"git","system":false},{"package":"htop","system":false},{"package":"linux-firmware","system":true},{"package":"yay-thing","system":false}])"},
+                      R"({"package":"git","system":false},{"package":"htop","system":false},{"package":"linux-firmware","system":true},{"package":"yay-thing","version":"2.0-1","url":"https://example.com/yay","system":false}])"},
         {"aur.txt", "yay-thing\n"},
         {"flatpak.txt", "org.example.App\n"},
         {"webapps.json", R"([{"name":"HEY","url":"https://hey.com","icon":"HEY","iconFile":".local/share/icons/hicolor/256x256/apps/HEY.png"}])"},
@@ -609,7 +615,7 @@ private slots:
         lists.names = {{"vim", "Vim"}};
         lists.system = {"git"};
         lists.themes = {{"mine", "hand-made", "", ""}, {"tokyo", "git", "https://example.com/tokyo", ""}};
-        lists.descriptions = SystemFacts::descriptions("Name            : vim\nVersion         : 9.1\nDescription     : Vi Improved: a text editor\n\n"
+        lists.packages = SystemFacts::packageInfo("Name            : vim\nVersion         : 9.1\nDescription     : Vi Improved: a text editor\nURL             : https://www.vim.org\n\n"
                                                        "Name            : git\nDescription     : None\n");
         // Two plugins: one on the bar after the tray, one in the folder but not switched on.
         lists.plugins = {{"weather", "git", "https://example.com/weather.git", ""}, {"off", "git", "https://example.com/off.git", ""}};
@@ -683,6 +689,8 @@ private slots:
         QCOMPARE(apps.at(1).toObject().value("name").toString(), QString("Vim"));
         QCOMPARE(apps.at(1).toObject().value("description").toString(), QString("Vi Improved: a text editor"));
         QVERIFY(!apps.at(0).toObject().contains("description"));
+        QCOMPARE(apps.at(1).toObject().value("version").toString(), QString("9.1"));
+        QCOMPARE(apps.at(1).toObject().value("url").toString(), QString("https://www.vim.org"));
         // Where each plugin was on, and what it says it does, for the restore.
         QCOMPARE(QJsonDocument::fromJson(report.value("bar.json")).array(),
                  QJsonArray({QJsonObject{{"folder", "weather"}, {"id", "acme.weather"}, {"section", "right"}, {"after", "omarchy.tray"}}}));
@@ -1736,6 +1744,160 @@ private slots:
         QVERIFY(!QFileInfo::exists(home + "/.config/omarchy/themes/mine"));
         QVERIFY(!QFileInfo::exists(home + "/.local/share/icons/hicolor/256x256/apps/HEY.png"));
         QVERIFY(!QFileInfo::exists(home + "/.local/state/omamove/restore/session.json"));
+        qputenv("PATH", path);
+    }
+
+    void aurInstallsOnlyTheExactName() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        const QString home = dir.filePath("home/anna");
+        QDir().mkpath(home);
+        const QString fake = fakeCommands(dir.path(), home);
+        items = {"reinstall.aur", "app:yay-thing"};
+        // The AUR lost yay-thing; a years-old beta and a current package both say they replace it.
+        write(fake + "/aur", R"({"type":"multiinfo","results":[]})");
+        write(fake + "/aur-provides-yay-thing", R"({"type":"search","results":[
+            {"Name":"yay-thing-beta","Version":"1.5-1","NumVotes":3,"OutOfDate":1680974734},
+            {"Name":"bad; rm","Version":"9-1","NumVotes":99,"OutOfDate":null},
+            {"Name":"yay-thing-v2","Version":"2.1-1","NumVotes":39,"OutOfDate":null}]})");
+        const RestoreSteps::Config config{home, home + "/.local/state/omamove/restore", dir.filePath("omarchy"), dir.filePath("skel")};
+        RestoreSteps steps(config);
+        QString error;
+        QVERIFY2(steps.start(index, items, &error), qPrintable(error));
+        QVERIFY(runStep(steps));
+        steps.next();
+        QVERIFY(runStep(steps));
+        steps.next();
+        QVERIFY(runStep(steps));
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-aur-add"));
+        RestoreSteps::Outcome apps = steps.outcome(RestoreSteps::Apps);
+        QVERIFY(apps.ok);
+        QCOMPARE(apps.missingIds, QStringList{"app:yay-thing"});
+        QCOMPARE(apps.failed, QStringList{"yay-thing 2.0-1 isn't in the AUR, so it wasn't installed. It may come from its own website: https://example.com/yay"});
+        // Both are offered, the current one first, and the beta marked as a step back.
+        QCOMPARE(apps.replacements.size(), 2);
+        QCOMPARE(apps.replacements[0].name, QString("yay-thing-v2"));
+        QVERIFY(apps.replacements[0].had.isEmpty() && !apps.replacements[0].outOfDate);
+        QCOMPARE(apps.replacements[1].name, QString("yay-thing-beta"));
+        QCOMPARE(apps.replacements[1].had, QString("2.0-1"));
+        QVERIFY(apps.replacements[1].outOfDate);
+
+        // They're still offered after a restart. Only one of them can be picked, and only it is installed.
+        RestoreSteps again(config);
+        QVERIFY(again.resume());
+        QCOMPARE(again.outcome(RestoreSteps::Apps).replacements.size(), 2);
+        QVERIFY(!again.pickReplacement("yay-thing", "something-else"));
+        write(fake + "/aur", R"({"type":"multiinfo","results":[{"Name":"yay-thing-v2","Version":"2.1-1","NumVotes":39,"OutOfDate":null}]})");
+        QVERIFY(again.pickReplacement("yay-thing", "yay-thing-v2"));
+        QVERIFY(runStep(again));
+        apps = again.outcome(RestoreSteps::Apps);
+        QVERIFY2(apps.missingIds.isEmpty() && apps.replacements.isEmpty(), qPrintable(apps.failed.join('\n')));
+        QVERIFY(readFile(fake + "/log").contains("omarchy-pkg-aur-add yay-thing-v2\n"));
+        QVERIFY(!readFile(fake + "/log").contains("yay-thing-beta"));
+        qputenv("PATH", path);
+    }
+
+    void windowOffersReplacements() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        const QString home = dir.filePath("home/anna");
+        QDir().mkpath(home);
+        const QString fake = fakeCommands(dir.path(), home);
+        write(fake + "/aur", R"({"type":"multiinfo","results":[{"Name":"yay-thing-v2","Version":"2.1-1","NumVotes":39,"OutOfDate":null}]})");
+        write(fake + "/aur-provides-yay-thing", R"({"type":"search","results":[
+            {"Name":"yay-thing-beta","Version":"1.5-1","NumVotes":3,"OutOfDate":1680974734},
+            {"Name":"yay-thing-v2","Version":"2.1-1","NumVotes":39,"OutOfDate":null}]})");
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(nullptr, home, dir.filePath("omarchy"));
+        RestoreFlow restore(nullptr, home, dir.filePath("omarchy"), dir.filePath("skel"));
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("packModel", backend.model());
+        engine.rootContext()->setContextProperty("restore", &restore);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        const auto finished = [&] { return restore.outcomes().value(restore.step()).toMap().value("finished").toBool() && !restore.running(); };
+        restore.openPath(index);
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        restore.next();
+        restore.giveSudoPassword("secret");
+        QTRY_VERIFY_WITH_TIMEOUT(!restore.needsSudo(), 10000);
+        if (!finished() && !restore.running())
+            restore.run();
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        restore.next();
+        QCOMPARE(restore.step(), int(RestoreSteps::Apps));
+        restore.run();
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        auto *rows = window->findChild<QObject *>("replacements");
+        QTRY_COMPARE(rows->property("count").toInt(), 2);
+        shot(window, "r3-apps-replacements");
+        window->resize(window->minimumSize());
+        QTest::qWait(100);
+        shot(window, "r3-apps-replacements-small");
+
+        // The first row's button installs only that: ghost, missing too, isn't tried again.
+        write(fake + "/available", "base\ngit\nsteam\nghost\n");
+        write(fake + "/log", "");
+        QQuickItem *row = nullptr;
+        QMetaObject::invokeMethod(rows, "itemAt", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, 0));
+        QVERIFY(QMetaObject::invokeMethod(item(row, "installInstead"), "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(finished(), 30000);
+        QVERIFY(readFile(fake + "/log").contains("omarchy-pkg-aur-add yay-thing-v2\n"));
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-add"));
+        QVERIFY(!restore.outcomes().value(RestoreSteps::Apps).toMap().value("missingIds").toStringList().contains("app:yay-thing"));
+        QTRY_COMPARE(rows->property("count").toInt(), 0);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        qputenv("PATH", path);
+    }
+
+    void aurAppsWithoutAnAnswerOrAlreadyProvided() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        QStringList items;
+        const QString index = packForSteps(dir.path(), &items);
+        const QString home = dir.filePath("home/anna");
+        QDir().mkpath(home);
+        const QString fake = fakeCommands(dir.path(), home);
+        RestoreSteps steps({home, home + "/.local/state/omamove/restore", dir.filePath("omarchy"), dir.filePath("skel")});
+        QString error;
+        QVERIFY2(steps.start(index, {"reinstall.aur", "app:yay-thing"}, &error), qPrintable(error));
+        QVERIFY(runStep(steps));
+        steps.next();
+        QVERIFY(runStep(steps));
+        steps.next();
+        // Offline, nothing is guessed.
+        write(fake + "/fail", "curl\n");
+        QVERIFY(runStep(steps));
+        QCOMPARE(steps.outcome(RestoreSteps::Apps).failed, QStringList{"yay-thing wasn't installed: the AUR couldn't be reached to look for it."});
+        QVERIFY(!readFile(fake + "/log").contains("omarchy-pkg-aur-add"));
+        // The AUR's own is older than what the computer had: installed, and said.
+        QFile::remove(fake + "/fail");
+        write(fake + "/aur", R"({"type":"multiinfo","results":[{"Name":"yay-thing","Version":"1.0-1","NumVotes":3,"OutOfDate":null}]})");
+        steps.reopen();
+        QVERIFY(runStep(steps));
+        QVERIFY(steps.outcome(RestoreSteps::Apps).missingIds.isEmpty());
+        QVERIFY(steps.outcome(RestoreSteps::Apps).notes.contains("The AUR has yay-thing 1.0-1, which is older than the 2.0-1 you had."));
+        // An installed package that stands in for it counts as here already.
+        write(fake + "/installed", "base\ngit\n");
+        QVERIFY(!RestoreSteps::presentChoices(steps.package(), home).contains("app:yay-thing"));
+        write(fake + "/provided", "yay-thing\n");
+        QVERIFY(RestoreSteps::presentChoices(steps.package(), home).contains("app:yay-thing"));
         qputenv("PATH", path);
     }
 

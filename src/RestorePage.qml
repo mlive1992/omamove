@@ -730,6 +730,7 @@ Item {
                                             Layout.fillWidth: true
                                             Layout.alignment: Qt.AlignTop
                                             text: modelData
+                                            textFormat: Text.PlainText
                                             color: theme.colors.red
                                             wrapMode: Text.Wrap
                                         }
@@ -737,6 +738,60 @@ Item {
                                             Layout.alignment: Qt.AlignTop
                                             text: page.step === 4 ? qsTr("new error") : qsTr("skipped")
                                             color: win.dim
+                                        }
+                                    }
+                                }
+                            }
+                            // AUR packages that say they replace one the AUR doesn't have: the user picks, or not.
+                            Repeater {
+                                objectName: "replacements"
+                                model: page.finished && page.step === 2 ? (page.outcome.replacements || []) : []
+                                delegate: Rectangle {
+                                    id: replacement
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: replacementLine.implicitHeight + win.textSize * 0.6
+                                    color: win.chrome
+                                    Rectangle {
+                                        width: parent.width
+                                        height: 1
+                                        color: win.rule
+                                    }
+                                    RowLayout {
+                                        id: replacementLine
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: win.textSize * 2.6
+                                        anchors.rightMargin: win.textSize * 0.8
+                                        spacing: win.textSize * 0.8
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: qsTr("%1 %2 from the AUR can replace %3").arg(replacement.modelData.name)
+                                                    .arg(replacement.modelData.version).arg(replacement.modelData.instead)
+                                                textFormat: Text.PlainText
+                                                wrapMode: Text.Wrap
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: text !== ""
+                                                text: [replacement.modelData.had ? qsTr("Older than the %1 you had.").arg(replacement.modelData.had) : "",
+                                                       replacement.modelData.outOfDate ? qsTr("Marked out of date in the AUR.") : ""].filter(t => t !== "").join(" ")
+                                                textFormat: Text.PlainText
+                                                color: theme.colors.yellow
+                                                wrapMode: Text.Wrap
+                                            }
+                                        }
+                                        OutlineButton {
+                                            objectName: "installInstead"
+                                            tone: theme.foreground
+                                            enabled: !restore.running
+                                            text: qsTr("Install")
+                                            Accessible.name: qsTr("Install %1").arg(replacement.modelData.name)
+                                            onClicked: restore.installInstead(replacement.modelData.instead, replacement.modelData.name)
                                         }
                                     }
                                 }

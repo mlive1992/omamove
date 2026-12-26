@@ -19,9 +19,11 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QThread>
+#include <QUrl>
 
 #include <algorithm>
 #include <csignal>
+#include <optional>
 #include <tuple>
 #include <unistd.h>
 
@@ -82,9 +84,12 @@ QJsonObject outcomeJson(const RestoreSteps::Outcome &o)
     QJsonArray skipped;
     for (const Restore::Skip &skip : o.skipped)
         skipped.append(QJsonArray{skip.path, skip.reason});
+    QJsonArray replacements;
+    for (const RestoreSteps::Replacement &r : o.replacements)
+        replacements.append(QJsonObject{{"instead", r.instead}, {"name", r.name}, {"version", r.version}, {"had", r.had}, {"outOfDate", r.outOfDate}});
     return {{"finished", o.finished}, {"ok", o.ok}, {"error", o.error}, {"notes", QJsonArray::fromStringList(o.notes)},
             {"failed", QJsonArray::fromStringList(o.failed)}, {"missingIds", QJsonArray::fromStringList(o.missingIds)}, {"inUse", o.inUse},
-            {"skipped", skipped}, {"written", o.written}};
+            {"skipped", skipped}, {"written", o.written}, {"replacements", replacements}};
 }
 
 RestoreSteps::Outcome outcomeFrom(const QJsonObject &json)
@@ -103,6 +108,11 @@ RestoreSteps::Outcome outcomeFrom(const QJsonObject &json)
     for (const QJsonValue &skip : json.value("skipped").toArray())
         o.skipped << Restore::Skip{skip.toArray().at(0).toString(), skip.toArray().at(1).toString()};
     o.written = json.value("written").toInt();
+    for (const QJsonValue &value : json.value("replacements").toArray()) {
+        const QJsonObject r = value.toObject();
+        o.replacements << RestoreSteps::Replacement{r.value("instead").toString(), r.value("name").toString(), r.value("version").toString(),
+                                                    r.value("had").toString(), r.value("outOfDate").toBool()};
+    }
     return o;
 }
 
@@ -214,6 +224,8 @@ bool RestoreSteps::start(const QString &index, const QStringList &items, QString
     m_identity = identity;
     m_index = QFileInfo(index).absoluteFilePath();
     m_items = items;
+    m_picks.clear();
+    m_only.clear();
     m_step = Check;
     m_outcomes.clear();
     if (!openPackage(error))
@@ -247,6 +259,10 @@ bool RestoreSteps::resume(const QByteArray &identity)
     m_items.clear();
     for (const QJsonValue &item : session.value("items").toArray())
         m_items << item.toString();
+    m_picks.clear();
+    const QJsonObject picks = session.value("picks").toObject();
+    for (auto it = picks.begin(); it != picks.end(); ++it)
+        m_picks.insert(it.key(), it.value().toString());
     m_step = Step(session.value("step").toInt());
     const QJsonObject outcomes = session.value("outcomes").toObject();
     for (auto it = outcomes.begin(); it != outcomes.end(); ++it)
@@ -258,13 +274,16 @@ bool RestoreSteps::resume(const QByteArray &identity)
 
 void RestoreSteps::save() const
 {
-    QJsonObject outcomes;
+    QJsonObject outcomes, picks;
+    for (auto it = m_picks.begin(); it != m_picks.end(); ++it)
+        picks.insert(it.key(), it.value());
     for (auto it = m_outcomes.begin(); it != m_outcomes.end(); ++it)
         outcomes.insert(QString::number(it.key()), outcomeJson(it.value()));
     QSaveFile file(m_config.state + QStringLiteral("/session.json"));
     file.setDirectWriteFallback(false);
     const QByteArray json = QJsonDocument(QJsonObject{{"index", m_index},
                                                       {"items", QJsonArray::fromStringList(m_items)},
+                                                      {"picks", picks},
                                                       {"step", int(m_step)},
                                                       {"outcomes", outcomes}}).toJson();
     if (file.open(QIODevice::WriteOnly) && file.write(json) == json.size())
@@ -362,6 +381,7 @@ void RestoreSteps::finishStep(const Outcome &outcome)
         o.notes << tr("You skipped the rest of this step.");
     }
     m_outcomes.insert(m_step, o);
+    m_only.clear();
     m_running = false;
     save();
     DiagnosticLog::info(QStringLiteral("Restore step %1 finished: %2 %3").arg(int(m_step)).arg(o.ok).arg(o.error));
@@ -411,12 +431,15 @@ void RestoreSteps::run()
                 const QString script = before.notes.takeFirst();
                 const auto result = [this, done, before] {
                     runWorker([this, before] {
-                        Outcome o = m_step == Apps ? appsResult() : pluginsThemesResult();
+                        Outcome o = m_step == Apps ? appsResult(before) : pluginsThemesResult();
                         o.notes = before.notes + o.notes;
                         o.failed = before.failed + o.failed;
                         o.missingIds = before.missingIds + o.missingIds;
                         o.skipped = before.skipped + o.skipped;
                         o.written += before.written;
+                        for (const Replacement &r : before.replacements)
+                            if (o.missingIds.contains(QStringLiteral("app:") + r.instead))
+                                o.replacements << r;
                         return o;
                     }, done);
                 };
@@ -514,6 +537,19 @@ void RestoreSteps::skipSnapshot()
     o.ok = true;
     o.notes << tr("No snapshot was made, so app installs can't be rolled back.");
     next();
+}
+
+bool RestoreSteps::pickReplacement(const QString &instead, const QString &name)
+{
+    const Outcome apps = m_outcomes.value(Apps);
+    if (m_running || m_step != Apps
+        || std::none_of(apps.replacements.begin(), apps.replacements.end(), [&](const Replacement &r) { return r.instead == instead && r.name == name; }))
+        return false;
+    m_picks.insert(instead, name);
+    m_only = instead;
+    m_outcomes.remove(m_step);
+    save();
+    return true;
 }
 
 void RestoreSteps::reopen()
@@ -655,6 +691,7 @@ bool fits(const QString &value, const QString &pattern)
     return QRegularExpression(QStringLiteral("\\A(?:") + pattern + QStringLiteral(")\\z")).match(value).hasMatch();
 }
 const QString packageName = QStringLiteral("[a-z0-9@_+][a-z0-9@._+-]*");
+const QString packageVersion = QStringLiteral("[A-Za-z0-9][A-Za-z0-9._+:~-]*");
 const QString flatpakId = QStringLiteral("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)+");
 const QString folderName = QStringLiteral("[A-Za-z0-9][A-Za-z0-9._-]*");
 
@@ -726,7 +763,7 @@ namespace {
 // What apps.json says: launcher names, and which packages are system ones (kernels, drivers,
 // fonts, libraries). A package packed before that was recorded offers all of its packages.
 struct AppsInfo {
-    QHash<QString, QString> names, descriptions;
+    QHash<QString, QString> names, descriptions, versions, urls;
     QSet<QString> system;
     bool isSystem(const QString &package) const { return system.contains(package); }
 };
@@ -742,8 +779,76 @@ AppsInfo appsInfo(const PackageReader::Package &package)
             info.system.insert(name);
         if (!app.value("description").toString().isEmpty())
             info.descriptions.insert(name, app.value("description").toString());
+        if (fits(app.value("version").toString(), packageVersion))
+            info.versions.insert(name, app.value("version").toString());
+        if (fits(app.value("url").toString(), QStringLiteral("https?://[^\\s]+")))
+            info.urls.insert(name, app.value("url").toString());
     }
     return info;
+}
+}
+
+namespace {
+struct AurPackage {
+    QString name, version;
+    bool outOfDate = false;
+    int votes = 0;
+};
+
+// What the AUR answers, or nothing when it can't be reached.
+std::optional<QList<AurPackage>> askAur(const QString &path)
+{
+    int code = -1;
+    const QByteArray json = output(QStringLiteral("curl"), {"-fsS", "--proto", "=https", "--max-time", "20",
+                                                            QStringLiteral("https://aur.archlinux.org/rpc/v5/") + path}, &code);
+    const QJsonObject answer = QJsonDocument::fromJson(json).object();
+    if (code != 0 || !answer.value("results").isArray() || answer.value("type").toString() == QLatin1String("error"))
+        return std::nullopt;
+    QList<AurPackage> found;
+    for (const QJsonValue &value : answer.value("results").toArray()) {
+        const QJsonObject package = value.toObject();
+        const QString name = package.value("Name").toString(), version = package.value("Version").toString();
+        if (fits(name, packageName) && fits(version, packageVersion))
+            found << AurPackage{name, version, !package.value("OutOfDate").isNull(), package.value("NumVotes").toInt()};
+    }
+    return found;
+}
+
+// The version the AUR has of each of these it has by exactly that name.
+std::optional<QHash<QString, QString>> aurVersions(const QStringList &names)
+{
+    QHash<QString, QString> versions;
+    for (qsizetype i = 0; i < names.size(); i += 100) {  // a longer address could be refused
+        QStringList asked;
+        for (const QString &name : names.mid(i, 100))
+            asked << QStringLiteral("arg%5B%5D=") + QString::fromLatin1(QUrl::toPercentEncoding(name));
+        const auto found = askAur(QStringLiteral("info?") + asked.join('&'));
+        if (!found)
+            return std::nullopt;
+        for (const AurPackage &package : *found)
+            versions.insert(package.name, package.version);
+    }
+    return versions;
+}
+
+bool olderThan(const QString &version, const QString &had)
+{
+    return !had.isEmpty() && output(QStringLiteral("vercmp"), {version, had}).trimmed().startsWith('-');
+}
+
+// The installed packages, and which of these names an installed one stands in for.
+QSet<QString> installedOrProvided(const QStringList &names)
+{
+    QSet<QString> installed = lines(output(QStringLiteral("pacman"), {"-Qq"}));
+    if (names.isEmpty())
+        return installed;
+    int code = -1;
+    const QSet<QString> lacking = lines(output(QStringLiteral("pacman"), QStringList{"-T", "--"} + names, &code));
+    if (code == 0 || code == 127)  // 127: it named the ones that are lacking
+        for (const QString &name : names)
+            if (!lacking.contains(name))
+                installed.insert(name);
+    return installed;
 }
 }
 
@@ -760,7 +865,7 @@ QStringList RestoreSteps::systemPackages(const PackageReader::Package &package)
 QSet<QString> RestoreSteps::presentChoices(const PackageReader::Package &package, const QString &home)
 {
     QSet<QString> present;
-    const QSet<QString> installed = lines(output(QStringLiteral("pacman"), {"-Qq"}));
+    const QSet<QString> installed = installedOrProvided(reportLines(package, QStringLiteral("aur.txt")));
     const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
     for (const Choice &choice : installChoices(package)) {
         const QString name = choice.id.section(':', 1);
@@ -817,6 +922,66 @@ QList<RestoreSteps::Choice> RestoreSteps::installChoices(const PackageReader::Pa
     return choices;
 }
 
+// Adds the AUR installs to script, and returns the one for m_only. Only a package the AUR has
+// by exactly that name is installed: for any other, yay would pick one that says it replaces it
+// by itself, and it could be anyone's, or years old. Those are offered to the user instead.
+QString RestoreSteps::aurScript(const QSet<QString> &available, QStringList *script, Outcome *o)
+{
+    const QStringList listed = reportLines(m_package, QStringLiteral("aur.txt"));
+    const QSet<QString> installed = installedOrProvided(listed);
+    const AppsInfo info = appsInfo(m_package);
+    QStringList wanted, asked;
+    for (const QString &name : listed)
+        if (!installed.contains(name) && m_items.contains(QStringLiteral("app:") + name)) {
+            wanted << name;
+            asked << name;
+            if (m_picks.contains(name))
+                asked << m_picks.value(name);
+        }
+    if (wanted.isEmpty())
+        return {};
+    const auto versions = aurVersions(asked);
+    QString only;
+    for (const QString &name : std::as_const(wanted)) {
+        const QString had = info.versions.value(name);
+        QString install = name;
+        // One the repositories have by now comes from there.
+        if (!available.contains(name)) {
+            if (!versions) {
+                o->failed << tr("%1 wasn't installed: the AUR couldn't be reached to look for it.").arg(name);
+                o->missingIds << QStringLiteral("app:") + name;
+                continue;
+            }
+            if (!versions->contains(name)) {
+                QList<AurPackage> found = askAur(QStringLiteral("search/%1?by=provides").arg(QString::fromLatin1(QUrl::toPercentEncoding(name))))
+                                              .value_or(QList<AurPackage>());
+                std::sort(found.begin(), found.end(), [](const AurPackage &a, const AurPackage &b) {
+                    return std::tuple(a.outOfDate, -a.votes, a.name) < std::tuple(b.outOfDate, -b.votes, b.name);
+                });
+                for (const AurPackage &package : found.mid(0, 5))
+                    o->replacements << Replacement{name, package.name, package.version,
+                                                   olderThan(package.version, had) ? had : QString(), package.outOfDate};
+                install = m_picks.value(name);
+                if (install.isEmpty() || !versions->contains(install)) {
+                    const QString what = had.isEmpty() ? name : name + QLatin1Char(' ') + had;
+                    o->failed << (info.urls.contains(name)
+                                      ? tr("%1 isn't in the AUR, so it wasn't installed. It may come from its own website: %2").arg(what, info.urls.value(name))
+                                      : tr("%1 isn't in the AUR, so it wasn't installed. It may come from its own website.").arg(what));
+                    o->missingIds << QStringLiteral("app:") + name;
+                    continue;
+                }
+            } else if (olderThan(versions->value(name), had)) {
+                o->notes << tr("The AUR has %1 %2, which is older than the %3 you had.").arg(name, versions->value(name), had);
+            }
+        }
+        const QString line = QStringLiteral("omarchy-pkg-aur-add ") + quoted(install) + QStringLiteral(" || true");
+        *script << line;
+        if (name == m_only)
+            only = line + '\n';
+    }
+    return only;
+}
+
 QString RestoreSteps::appsScript(Outcome *o)
 {
     // Already installed is left be; a package the repositories don't have is
@@ -841,10 +1006,11 @@ QString RestoreSteps::appsScript(Outcome *o)
         script << QStringLiteral("omarchy-pkg-add ") + repo.first();
     else if (!repo.isEmpty())
         script << QStringLiteral("omarchy-pkg-add %1 || for name in %1; do omarchy-pkg-add \"$name\" || true; done").arg(repo.join(' '));
-    if (m_items.contains(QStringLiteral("reinstall.aur")))
-        for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
-            if (!installed.contains(name) && m_items.contains(QStringLiteral("app:") + name))
-                script << QStringLiteral("omarchy-pkg-aur-add ") + quoted(name) + QStringLiteral(" || true");
+    if (m_items.contains(QStringLiteral("reinstall.aur"))) {
+        const QString only = aurScript(available, &script, o);
+        if (!m_only.isEmpty())
+            return only;
+    }
     if (m_items.contains(QStringLiteral("reinstall.flatpak"))) {
         const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
         QStringList wanted;
@@ -888,7 +1054,7 @@ void RestoreSteps::missing(Outcome *o, const QString &failure, const QString &na
         o->failed << failure;
 }
 
-RestoreSteps::Outcome RestoreSteps::appsResult()
+RestoreSteps::Outcome RestoreSteps::appsResult(const Outcome &before)
 {
     Outcome o;
     const QSet<QString> installed = lines(output(QStringLiteral("pacman"), {"-Qq"}));
@@ -897,10 +1063,15 @@ RestoreSteps::Outcome RestoreSteps::appsResult()
         for (const QString &name : reportLines(m_package, QStringLiteral("packages.txt")))
             if (!installed.contains(name) && available.contains(name) && m_items.contains(QStringLiteral("app:") + name))
                 missing(&o, tr("%1 couldn't be installed.").arg(name), name, QStringLiteral("app:") + name);
-    if (m_items.contains(QStringLiteral("reinstall.aur")))
-        for (const QString &name : reportLines(m_package, QStringLiteral("aur.txt")))
-            if (!installed.contains(name) && m_items.contains(QStringLiteral("app:") + name))
-                missing(&o, tr("%1 couldn't be installed.").arg(name), name, QStringLiteral("app:") + name);
+    if (m_items.contains(QStringLiteral("reinstall.aur"))) {
+        const QStringList listed = reportLines(m_package, QStringLiteral("aur.txt"));
+        const QSet<QString> here = installedOrProvided(listed);
+        for (const QString &name : listed) {
+            const QString id = QStringLiteral("app:") + name, wanted = m_picks.value(name, name);
+            if (!here.contains(name) && !here.contains(wanted) && m_items.contains(id) && !before.missingIds.contains(id))
+                missing(&o, tr("%1 couldn't be installed.").arg(wanted), wanted, id);
+        }
+    }
     if (m_items.contains(QStringLiteral("reinstall.flatpak"))) {
         const QSet<QString> flatpaks = lines(output(QStringLiteral("flatpak"), {"list", "--app", "--columns=application"}));
         for (const QString &id : reportLines(m_package, QStringLiteral("flatpak.txt")))
