@@ -20,6 +20,8 @@ class PackModel : public QAbstractListModel {
     Q_PROPERTY(int lockedCount READ lockedCount NOTIFY selectionChanged)
     // The kinds of tag the list has, for its legend.
     Q_PROPERTY(QStringList tagKinds READ tagKinds NOTIFY selectionChanged)
+    // Files left out of an unencrypted package because they look like they hold a token or password.
+    Q_PROPERTY(int heldBackCount READ heldBackCount NOTIFY selectionChanged)
     Q_PROPERTY(bool encrypted READ encrypted WRITE setEncrypted NOTIFY encryptedChanged)
 
 public:
@@ -61,6 +63,7 @@ public:
     int itemCount() const { return int(m_entries.size()); }
     int lockedCount() const;
     QStringList tagKinds() const;
+    int heldBackCount() const;
     bool encrypted() const { return m_encrypted; }
     void setEncrypted(bool encrypted);
 
@@ -80,6 +83,7 @@ private:
         QStringList tags;
         bool selected = false;
         bool secret = false;
+        bool wanted = false;    // ticked by default, once it may be: a settings file that holds a token
         QString detail;         // shown under the label: "Theme made by hand"
         int count = -1;         // a reinstall list's length, shown as "%Ln to reinstall"
         QString neededBy;       // the file that loads this one, which ticks it too
@@ -97,8 +101,12 @@ private:
         QList<int> entries;  // every entry below a group or app
     };
 
+    static void lockTokens(Entry *entry);
+    // The item as it would be packed now: without the files only an encrypted package may hold.
+    Scanner::Item packed(const Entry &entry) const;
     bool selectable(const Entry &entry) const { return !entry.secret || m_encrypted; }
     bool shown(int row) const;
+    QString itemDetail(const Row &row) const;
     void select(const QList<int> &entries, bool on);
     void refresh();
 

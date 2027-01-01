@@ -1,6 +1,7 @@
 #include "scanner.h"
 
 #include "pathsafety.h"
+#include "tokens.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -133,6 +134,19 @@ void forEachFile(const QString &home, const Item &item, const std::function<void
     const QSet<QString> excluded(item.excluded.begin(), item.excluded.end());
     walk(home, item.tree, [&](const QString &rel) { return excluded.contains(rel); },
          [&](const QString &rel, qint64) { visit(rel); });
+}
+
+void findTokens(const QString &home, Item *item, const QSet<QString> &downloaded)
+{
+    item->tokens.clear();
+    forEachFile(home, *item, [&](const QString &rel) {
+        const QStringList parts = rel.split('/');
+        if (std::any_of(parts.begin(), parts.end(), [&](const QString &part) { return downloaded.contains(part); }))
+            return;
+        const QString path = home + '/' + rel;
+        if (const Tokens::Found found = Tokens::findIn(path); found.line > 0)
+            item->tokens << Token{rel, found.line, found.kind, QFileInfo(path).size()};
+    });
 }
 
 QJsonObject loadCatalogue(const QString &path)
@@ -379,6 +393,18 @@ QList<Item> scan(const QJsonObject &catalogue, const QString &home, const QStrin
             addTree(item, junk);
         }
     }
+
+    // A settings file can hold a token too (.bashrc, a tool's config), so each is read for one.
+    // Personal files aren't; nor are conversations and browser profiles, which the catalogue marks.
+    QSet<QString> unread;
+    for (const QJsonValue &value : catalogue.value("entries").toArray())
+        if (!value.toObject().value("tokens").toBool(true))
+            unread.insert(value.toObject().value("id").toString());
+    const QStringList folders = strings(catalogue.value("downloadedNames"));
+    const QSet<QString> downloaded(folders.begin(), folders.end());
+    for (Item &item : items)
+        if (item.travel == QLatin1String("copy") && item.group != QLatin1String("personal") && !unread.contains(item.id))
+            findTokens(home, &item, downloaded);
     return items;
 }
 

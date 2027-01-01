@@ -227,6 +227,20 @@ bool isDefault(const QString &rel, const Restore::Options &options)
         || (!options.skel.isEmpty() && exists(options.skel + '/' + rel)) || firstLogin.contains(rel);
 }
 
+// Where a packed link will point, with the old home's path made the new one's.
+QString linkFor(const QJsonObject &member, const ItemInfo &item, const QString &from, const QString &home)
+{
+    const QString link = member.value("target").toString();
+    return !item.personal && from != home && PathRewrite::mentions(link.toUtf8(), from)
+        ? QString::fromUtf8(PathRewrite::rewrite(link.toUtf8(), from, home)) : link;
+}
+
+bool staysInHome(const QString &target, const QString &pointsTo, const QString &home)
+{
+    const QString resolved = QDir::cleanPath(QDir::isAbsolutePath(pointsTo) ? pointsTo : QFileInfo(target).absolutePath() + '/' + pointsTo);
+    return PathSafety::isBeneath(resolved, home) && PathSafety::isBeneath(realPath(resolved), realPath(home));
+}
+
 void setTimes(int fd, const QJsonObject &member)
 {
     const struct timespec times[2] = {{0, UTIME_OMIT},
@@ -273,6 +287,40 @@ Preview preview(const PackageReader::Package &package, const QStringList &items,
 QString keptReason()
 {
     return tr("Something was already there, so it was kept.");
+}
+
+QHash<QString, Changes> changes(const PackageReader::Package &package, const Options &options)
+{
+    QHash<QString, Changes> all;
+    const QString from = package.manifest.value("home").toString();
+    const QHash<int, ItemInfo> chosen = chosenItems(package, options.items);
+    const QJsonArray items = package.manifest.value("items").toArray();
+    for (const QJsonValue &value : package.manifest.value("members").toArray()) {
+        const QJsonObject member = value.toObject();
+        const int index = member.value("item").toInt();
+        const auto item = chosen.constFind(index);
+        if (item == chosen.constEnd() || member.value("piece").toInt() > 1)
+            continue;
+        const QString rel = targetOf(member, *item, from, options.home), target = options.home + '/' + rel;
+        if (!PathSafety::isSafeRelative(rel))
+            continue;
+        const bool link = member.contains("target");
+        const QString pointsTo = link ? linkFor(member, *item, from, options.home) : QString();
+        if (link && !staysInHome(target, pointsTo, options.home))
+            continue;  // left out
+        Changes &these = all[items.at(index).toObject().value("id").toString()];
+        // Only one of Omarchy's own files is read, to see whether it's the same already: any other stays.
+        if (!exists(target))
+            these.added << rel;
+        else if (!isDefault(rel, options) || QFileInfo(target).isDir()
+                 || (link && QFileInfo(target).isSymLink() && checksum(target) == linkChecksum(encoded(pointsTo)))
+                 || (!link && !rewrites(member, *item, from, options.home) && !member.contains("pieces")
+                     && checksum(target) == member.value("sha256").toString().toLatin1()))
+            these.kept << rel;
+        else
+            these.replaced << rel;
+    }
+    return all;
 }
 
 Result restore(const PackageReader::Package &package, const Options &options)
@@ -438,18 +486,17 @@ Result restore(const PackageReader::Package &package, const Options &options)
             if (there && !rewrites(member, item, from, home) && pieces == 0
                 && checksum(target) == member.value("sha256").toString().toLatin1())
                 return next();  // already the same
-            if (there && !isDefault(rel, options))
+            const bool replaceable = !rel.contains(QLatin1String("/.git/"))
+                && std::any_of(options.replace.begin(), options.replace.end(), [&](const QString &folder) { return rel.startsWith(folder); });
+            if (there && !replaceable && !isDefault(rel, options))
                 return skip(keptReason());
 
-            const QString link = member.value("target").toString();
             if (member.contains("target")) {
                 // A link stays a link; one leading out of the home folder is left out.
-                QString pointsTo = link;
-                if (!item.personal && from != home && PathRewrite::mentions(link.toUtf8(), from))
-                    pointsTo = QString::fromUtf8(PathRewrite::rewrite(link.toUtf8(), from, home));
-                const QString resolved = QDir::cleanPath(QDir::isAbsolutePath(pointsTo)
-                                                             ? pointsTo : QFileInfo(target).absolutePath() + '/' + pointsTo);
-                if (!PathSafety::isBeneath(resolved, home) || !PathSafety::isBeneath(realPath(resolved), realPath(home)))
+                const QString pointsTo = linkFor(member, item, from, home);
+                if (there && S_ISLNK(st.st_mode) && checksum(target) == linkChecksum(encoded(pointsTo)))
+                    return next();  // already the same
+                if (!staysInHome(target, pointsTo, home))
                     return skip(tr("It is a link that leads outside the home folder."));
                 journal.add({{"intent", rel}, {"backup", there}});
                 if (there && !moveTo(target, journal.backup(rel))) {

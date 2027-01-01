@@ -5,6 +5,7 @@
 
 #include "packagereader.h"
 
+#include <QHash>
 #include <QList>
 #include <QPair>
 #include <QString>
@@ -29,12 +30,20 @@ struct Preview {
 };
 Preview preview(const PackageReader::Package &package, const QStringList &items, const QString &home);
 
+// What restoring an item would do to the files in the home folder, by path.
+struct Changes {
+    QStringList replaced;  // Omarchy's own files that make way, kept for Undo
+    QStringList added;
+    QStringList kept;      // already here, and left as they are
+};
+
 struct Options {
     QString home;
     QString journal;        // folder for the journal and the replaced files, kept out of what's restored
     QString omarchyConfig;  // $OMARCHY_PATH/config: an existing file Omarchy ships may be replaced
     QString skel = QStringLiteral("/etc/skel");  // what a new user's home starts with, Omarchy's defaults too
     QStringList items;      // ids of the package's items to restore
+    QStringList replace;    // folders, each ending in /, whose files may be replaced too: a plugin just cloned
     QString under;          // when set, only plain files below this folder, none executable: no links
     std::function<bool(qint64 done, qint64 total)> progress;  // returning false stops between files
     std::function<void(const QString &item)> itemDone;          // an item's last file is written, kept or skipped
@@ -51,6 +60,9 @@ struct Result {
 // Restores the items, or carries on with a restore that stopped: files the
 // journal says are written are left alone, and one cut off mid-write is undone first.
 Result restore(const PackageReader::Package &package, const Options &options);
+
+// What restore() would do with each of options.items, by the item's id. Writes nothing.
+QHash<QString, Changes> changes(const PackageReader::Package &package, const Options &options);
 
 struct UndoResult {
     int putBack = 0;    // replaced files returned

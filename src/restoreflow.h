@@ -27,6 +27,8 @@ class RestoreFlow : public QObject {
     Q_PROPERTY(QVariantList checklist READ checklist NOTIFY changed)
     Q_PROPERTY(QStringList items READ items NOTIFY changed)
     Q_PROPERTY(QVariantMap preview READ preview NOTIFY changed)
+    // What the Settings step would do with what's ticked: {replaced, added, kept, theme}; empty in every other step.
+    Q_PROPERTY(QVariantMap changes READ changes NOTIFY changed)
     Q_PROPERTY(QVariantMap undone READ undone NOTIFY changed)
     // An encrypted package waiting for its password (sketch screen 4b).
     Q_PROPERTY(bool needsPassword READ needsPassword NOTIFY changed)
@@ -65,6 +67,7 @@ public:
     QVariantList outcomes() const;
     QVariantList checklist() const;
     QVariantMap preview() const;
+    QVariantMap changes() const;
     QVariantMap undone() const { return m_undone; }
     bool needsSudo() const { return !needsPassword() && m_steps.needsPassword(); }
     bool sudoChecking() const { return m_sudoChecking; }
@@ -116,6 +119,7 @@ private:
     QString m_openError;
     QVariantMap m_undone;
     mutable QHash<int, qint64> m_sizes;            // by item, added up once for each package
+    QHash<QString, Restore::Changes> m_changes;  // what the Settings step would do, by item
     mutable QHash<int, QStringList> m_paths;       // by item, the files it writes
     QString m_lockedIndex;  // waiting for its password
     bool m_resuming = false, m_unlocking = false;

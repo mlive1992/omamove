@@ -18,6 +18,10 @@ struct Source {
                     // "link": a link to a folder in home; "hand-made": pack the folder
     QString url;    // for "git"
     QString target; // for "package" and "link"
+    // For "git": the files the user changed or added, inside the folder, and the version
+    // of the plugin or theme they were changed on.
+    QStringList changed = {};
+    QString commit = {};
 };
 
 struct WebApp {

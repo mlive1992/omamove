@@ -17,14 +17,15 @@ namespace SystemFacts {
 namespace {
 
 // Runs a read-only command; ok is false when it is missing or fails.
-QString run(const QString &program, const QStringList &arguments, bool *ok = nullptr)
+QString run(const QString &program, const QStringList &arguments, bool *ok = nullptr, bool withErrors = true)
 {
     if (ok)
         *ok = false;
     if (QStandardPaths::findExecutable(program).isEmpty())
         return {};
     QProcess process;
-    process.setProcessChannelMode(QProcess::MergedChannels);
+    if (withErrors)
+        process.setProcessChannelMode(QProcess::MergedChannels);
     process.start(program, arguments);
     if (!process.waitForFinished(30000)) {
         process.kill();
@@ -59,6 +60,32 @@ QString originUrl(const QString &folder)
         }
     }
     return {};
+}
+
+// What the user changed in a clone: edits, files of their own, and commits that aren't in the
+// repository it came from. Files the repository ignores and ones the user deleted aren't listed.
+void findChanges(const QString &folder, Source *source)
+{
+    const auto git = [&](const QStringList &arguments, bool *ok) {
+        // Nothing is written in the clone, and nothing its config names is run.
+        return run(QStringLiteral("git"), QStringList{"--no-optional-locks", "-C", folder, "-c", "core.fsmonitor=false"} + arguments, ok, false);
+    };
+    bool ok = false;
+    QString commit = git({"merge-base", "HEAD", "@{upstream}"}, &ok).trimmed();
+    if (!ok)
+        commit = git({"rev-parse", "HEAD"}, &ok).trimmed();
+    static const QRegularExpression hash(QStringLiteral("\\A[0-9a-f]{40,64}\\z"));
+    if (!ok || !hash.match(commit).hasMatch())
+        return;
+    QStringList files = git({"diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", "--diff-filter=d", commit, "--"}, &ok)
+                            .split(QChar(0), Qt::SkipEmptyParts);
+    files += git({"ls-files", "--others", "--exclude-standard", "-z"}, &ok).split(QChar(0), Qt::SkipEmptyParts);
+    files.removeIf([&](const QString &rel) { const QFileInfo info(folder + '/' + rel); return !info.isFile() && !info.isSymLink(); });
+    files.removeDuplicates();
+    files.sort();
+    source->changed = files;
+    if (!files.isEmpty())
+        source->commit = commit;
 }
 
 }
@@ -104,6 +131,8 @@ QList<Source> sources(const QString &home, const QString &folder)
         } else {
             source.url = originUrl(info.filePath());
             source.kind = source.url.isEmpty() ? QStringLiteral("hand-made") : QStringLiteral("git");
+            if (source.kind == QLatin1String("git"))
+                findChanges(info.filePath(), &source);
         }
         out << source;
     }

@@ -162,8 +162,13 @@ Item {
     }
     Shortcut {
         sequence: "F"
-        enabled: restore.active && !win.typing && rewrite.visible
-        onActivated: rewrite.open = !rewrite.open
+        enabled: restore.active && !win.typing && (rewrite.visible || willChange.visible)
+        onActivated: {
+            if (rewrite.visible)
+                rewrite.open = !rewrite.open
+            else
+                willChange.open = !willChange.open
+        }
     }
     Shortcut {
         sequence: "D"
@@ -520,6 +525,53 @@ Item {
                         Lines {
                             shown: rewrite.open
                             items: (restore.preview.rewritten || []).concat(restore.preview.renamed || [])
+                            limit: 200
+                        }
+                    }
+
+                    // What the Settings step will do to the files here, before it runs; it follows the ticks.
+                    Box {
+                        id: willChange
+                        objectName: "willChange"
+                        readonly property var files: restore.changes
+                        readonly property var replaced: files.replaced || []
+                        readonly property var added: files.added || []
+                        readonly property var kept: files.kept || []
+                        visible: page.step === 4 && !page.finished && !restore.running
+                                 && replaced.length + added.length + kept.length > 0
+                        heading: qsTr("What will change")
+                        property bool open: false
+
+                        Label {
+                            objectName: "willChangeText"
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            color: win.dim
+                            text: [willChange.replaced.length > 0 ? qsTr("%Ln of Omarchy's own files are replaced with yours.", "", willChange.replaced.length) : "",
+                                   willChange.added.length > 0 ? qsTr("%Ln files are added.", "", willChange.added.length) : "",
+                                   willChange.kept.length > 0 ? qsTr("%Ln files are already here and stay as they are.", "", willChange.kept.length) : "",
+                                   willChange.files.theme ? qsTr("The theme becomes %1.").arg(willChange.files.theme) : ""
+                                  ].filter(s => s !== "").join(" ")
+                        }
+                        ActionButton {
+                            flat: true
+                            text: willChange.open ? qsTr("Hide the files (F)") : qsTr("Show the files (F)")
+                            onClicked: willChange.open = !willChange.open
+                        }
+                        // The rows are made only once they're asked for.
+                        Lines {
+                            heading: qsTr("Replaced")
+                            items: willChange.open ? willChange.replaced : []
+                            limit: 200
+                        }
+                        Lines {
+                            heading: qsTr("Added")
+                            items: willChange.open ? willChange.added : []
+                            limit: 200
+                        }
+                        Lines {
+                            heading: qsTr("Stay as they are")
+                            items: willChange.open ? willChange.kept : []
                             limit: 200
                         }
                     }

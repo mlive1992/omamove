@@ -639,7 +639,8 @@ RestoreSteps::Outcome RestoreSteps::check()
     return o;
 }
 
-RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, const QString &name, const QString &under)
+RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, const QString &name, const QString &under,
+                                                 const QStringList &replace)
 {
     QStringList ids;
     for (const QJsonValue &value : m_package.manifest.value("items").toArray()) {
@@ -666,6 +667,7 @@ RestoreSteps::Outcome RestoreSteps::restoreGroups(const QStringList &groups, con
     options.skel = m_config.skel;
     options.items = ids;
     options.under = under;
+    options.replace = replace;
     options.progress = [this](qint64 done, qint64 total) {
         reportProgress(done, total);
         return !m_skip;
@@ -693,6 +695,7 @@ bool fits(const QString &value, const QString &pattern)
 const QString packageName = QStringLiteral("[a-z0-9@_+][a-z0-9@._+-]*");
 const QString packageVersion = QStringLiteral("[A-Za-z0-9][A-Za-z0-9._+:~-]*");
 const QString flatpakId = QStringLiteral("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)+");
+const QString commitHash = QStringLiteral("[0-9a-f]{40,64}");
 const QString folderName = QStringLiteral("[A-Za-z0-9][A-Za-z0-9._-]*");
 
 bool validName(const QString &name) { return fits(name, folderName) && !name.contains(QLatin1String("..")); }
@@ -860,6 +863,15 @@ QStringList RestoreSteps::systemPackages(const PackageReader::Package &package)
         if (info.isSystem(name))
             out << name;
     return out;
+}
+
+QString RestoreSteps::changesTo(const PackageReader::Package &package, const QString &kind, const QString &name)
+{
+    const QString id = QStringLiteral("changes.%1.%2").arg(kind, name);
+    for (const QJsonValue &value : package.manifest.value("items").toArray())
+        if (value.toObject().value("id").toString() == id)
+            return id;
+    return {};
 }
 
 QSet<QString> RestoreSteps::presentChoices(const PackageReader::Package &package, const QString &home)
@@ -1115,9 +1127,14 @@ QString RestoreSteps::pluginsThemesScript(Outcome *o)
                     continue;
                 if (!m_items.contains(choiceId(kind, name)))
                     continue;
+                // One the user changed goes back to the version they changed: over a newer one, their
+                // files could undo its fixes or not fit it at all.
+                const QString commit = source.value("commit").toString();
+                const QString back = !changesTo(m_package, kind, name).isEmpty() && fits(commit, commitHash)
+                    ? QStringLiteral(" && git -C %1 -c core.hooksPath=/dev/null reset --quiet --hard %2").arg(quoted(folder), commit) : QString();
                 script << (kind == QLatin1String("plugins") ? QStringLiteral("omarchy-plugin-add ") : QStringLiteral("omarchy-theme-install "))
                               + quoted(source.value("url").toString())
-                              + (kind == QLatin1String("plugins") ? QStringLiteral(" --yes || true") : QStringLiteral(" || true"));
+                              + (kind == QLatin1String("plugins") ? QStringLiteral(" --yes") : QString()) + back + QStringLiteral(" || true");
                 any = true;
             } else if (how == QLatin1String("link")) {
                 o->notes << tr("%1 was a link to %2 on the old computer, so it can't be brought.").arg(name, source.value("target").toString());
@@ -1133,6 +1150,7 @@ QString RestoreSteps::pluginsThemesScript(Outcome *o)
 RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
 {
     Outcome o;
+    QStringList files{QStringLiteral("handmade")}, changed;
     for (const auto &[kind, file] : {std::pair{QStringLiteral("plugins"), QStringLiteral("plugins.json")},
                                      std::pair{QStringLiteral("themes"), QStringLiteral("themes.json")}}) {
         if (!m_items.contains(QStringLiteral("reinstall.") + kind))
@@ -1140,6 +1158,23 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
         for (const QJsonValue &value : reportJson(m_package, file)) {
             const QJsonObject source = value.toObject();
             const QString name = source.value("name").toString();
+            const QString rel = QStringLiteral(".config/omarchy/") + kind + '/' + name + '/', folder = m_config.home + '/' + rel;
+            // The user's own changes, over the version they were made on and no other.
+            if (const QString changes = changesTo(m_package, kind, name);
+                !changes.isEmpty() && m_items.contains(choiceId(kind, name)) && QFileInfo::exists(folder)) {
+                const auto at = [&](const QString &what) {
+                    return QString::fromUtf8(output(QStringLiteral("git"), {"-C", folder, "rev-parse", what})).trimmed();
+                };
+                const QString here = at(QStringLiteral("HEAD"));
+                if (!here.isEmpty() && here == source.value("commit").toString()) {
+                    files << changes;
+                    changed << rel;
+                    if (at(QStringLiteral("@{upstream}")) != here)
+                        o.notes << tr("%1 is at the version you changed, not its newest one.").arg(name);
+                } else {
+                    o.notes << tr("Your changes to %1 weren't used, because the version you changed is no longer there to download. They're still in the package.").arg(name);
+                }
+            }
             if (source.value("kind").toString() != QLatin1String("git")
                 || QFileInfo::exists(m_config.home + QStringLiteral("/.config/omarchy/") + kind + '/' + name))
                 continue;
@@ -1149,7 +1184,7 @@ RestoreSteps::Outcome RestoreSteps::pluginsThemesResult()
         }
     }
     // Made by hand: copied from the package, after the installs, which replace a folder of the same name.
-    const Outcome made = restoreGroups({QStringLiteral("handmade")}, QStringLiteral("plugins-themes"));
+    const Outcome made = restoreGroups(files, QStringLiteral("plugins-themes"), {}, changed);
     o.ok = made.ok;
     o.error = made.error;
     o.skipped = made.skipped;
@@ -1197,6 +1232,24 @@ void RestoreSteps::switchOnPlugins(Outcome *o) const
     }
 }
 
+namespace {
+const QStringList settingsGroups{"omarchy", "apps", "agents", "browsers", "other"};
+}
+
+QHash<QString, Restore::Changes> RestoreSteps::settingsChanges() const
+{
+    Restore::Options options;
+    options.home = m_config.home;
+    options.omarchyConfig = m_config.omarchyPath + QStringLiteral("/config");
+    options.skel = m_config.skel;
+    for (const QJsonValue &value : m_package.manifest.value("items").toArray()) {
+        const QJsonObject item = value.toObject();
+        if (item.value("travel").toString() != QLatin1String("secret") && settingsGroups.contains(item.value("group").toString()))
+            options.items << item.value("id").toString();
+    }
+    return Restore::changes(m_package, options);
+}
+
 RestoreSteps::Outcome RestoreSteps::settings()
 {
     // Only errors the new settings bring count; ones already there are not ours (§11a).
@@ -1204,7 +1257,7 @@ RestoreSteps::Outcome RestoreSteps::settings()
     // for Lua errors in Hyprland 0.57, while the running session shows them.
     const auto errors = [] { return hyprlandErrors(output(QStringLiteral("Hyprland"), {"--verify-config"})); };
     const QSet<QString> before = errors();
-    Outcome o = restoreGroups({"omarchy", "apps", "agents", "browsers", "other"}, QStringLiteral("settings"));
+    Outcome o = restoreGroups(settingsGroups, QStringLiteral("settings"));
     if (!o.ok)
         return o;
     // The old computer's theme, once its files are here: built in, or added in step 4.

@@ -42,6 +42,9 @@ public:
     static QList<Choice> installChoices(const PackageReader::Package &package);
     // Packages that are neither an app nor a command (libraries, fonts, drivers, the kernel): never installed, only listed.
     static QStringList systemPackages(const PackageReader::Package &package);
+    // The id of the package's item with the user's changes to a git plugin or theme, empty when it
+    // has none; kind is "plugins" or "themes".
+    static QString changesTo(const PackageReader::Package &package, const QString &kind, const QString &name);
     // The apps, web apps, themes and plugins in the package that this computer already has.
     static QSet<QString> presentChoices(const PackageReader::Package &package, const QString &home);
 
@@ -97,6 +100,8 @@ public:
     void setItems(const QStringList &items);
     // What the move to another home changes, found by the Check step.
     Restore::Preview preview() const { return m_preview; }
+    // What the Settings step would do to this computer's files, by item, ticked or not.
+    QHash<QString, Restore::Changes> settingsChanges() const;
 
     // Whether the current step runs Omarchy commands that call sudo, and the
     // password for them isn't held yet. run() waits for it.
@@ -143,7 +148,8 @@ private:
     void save() const;
     void watchState();
     bool openPackage(QString *error);
-    Outcome restoreGroups(const QStringList &groups, const QString &journal, const QString &under = {});
+    Outcome restoreGroups(const QStringList &groups, const QString &journal, const QString &under = {},
+                          const QStringList &replace = {});
     QString journal(const QString &name) const;
 
     Outcome check();

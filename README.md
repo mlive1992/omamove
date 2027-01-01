@@ -20,10 +20,17 @@ a snapshot first and an undo afterwards.
   apps, shell plugins and themes are listed in the package. On the new computer you tick which to
   install, and they're installed with Omarchy's own commands. Anything already there is left as it
   is.
+- **Your changes to plugins and themes come too.** If you edited a plugin or theme that came from
+  git, or added files to it, those files are packed. On the new computer it goes back to the version
+  you changed, with your files on top.
 - **Tags warn you.** Rows are tagged *hardware-specific* (kernels, drivers, firmware that may not
   suit the new computer), *reinstall*, *made by hand*, *large* (1 GB or more) and *locked*.
 - **Encryption for secrets.** Encrypt the package with a password (age). SSH and GPG keys, tokens,
   sign-ins and saved logins can only be packed into an encrypted package.
+- **Spots tokens in ordinary files.** Settings files such as `.bashrc` are checked for tokens, keys
+  and passwords. One that looks like it holds any is left out of an unencrypted package, and its row
+  says so; press `V` to see which file and line. Personal files, conversations with AI agents,
+  browser profiles and files over 1 MB aren't checked.
 - **Works on any drive.** The package is split into parts of about 4 GB (tar + zstd), so it fits
   on a FAT32 stick. Before packing, Omamove shows the free space and how long it should take on that
   drive.
@@ -35,6 +42,8 @@ a snapshot first and an undo afterwards.
   installs can be undone from the boot menu.
 - **A different username is fine.** When the new account has another name, paths inside settings
   files are rewritten to the new home. Press `F` to see which files were rewritten.
+- **See what will change first.** Before the settings step runs, it says how many of Omarchy's files
+  will be replaced, how many are added and how many stay as they are. Press `F` to list them.
 - **Hyprland errors are caught.** After the settings step, Omamove asks Hyprland to check the config.
   If the restored settings cause errors, it lists them and `T` takes the settings back.
 - **Undo.** `U` removes what the restore added to your home and puts back the default files it

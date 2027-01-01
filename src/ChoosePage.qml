@@ -442,6 +442,12 @@ Item {
                             color: win.dim
                             text: qsTr("%Ln locked items can now be ticked in the list: sign-ins, saved logins, keys and tokens.", "", packModel.lockedCount)
                         }
+                        Small {
+                            objectName: "heldBack"
+                            visible: packModel.heldBackCount > 0
+                            color: theme.colors.yellow
+                            text: qsTr("%Ln settings files look like they hold a password or token, so they're left out unless you turn this on. Press V on a row that says so to see which.", "", packModel.heldBackCount)
+                        }
                         ColumnLayout {
                             visible: packModel.encrypted
                             Layout.fillWidth: true

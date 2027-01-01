@@ -413,6 +413,12 @@ void RestoreFlow::runIfNothingToChoose()
         m_steps.setItems(items);
         emit changed();
     }
+    // Read on reaching the step, since the ones before it write files too; a tick only adds it up again.
+    // shortcut: one look at each file on the GUI thread, a fraction of a second; move it to a worker if that shows.
+    m_changes = current == RestoreSteps::Settings && !m_steps.outcome(m_steps.step()).finished
+        ? m_steps.settingsChanges() : QHash<QString, Restore::Changes>();
+    if (!m_changes.isEmpty())
+        emit changed();
     // A step with nothing to tick has nothing to wait for, except the snapshot,
     // which asks for the password and so starts when the user says.
     const int step = m_steps.step();
@@ -580,6 +586,18 @@ QVariantList RestoreFlow::checklist() const
     const int step = m_steps.step();
     QVariantList rows;
     // What this computer already has goes under one closed row at the end, nothing to tick.
+    const QJsonArray items = package.manifest.value("items").toArray();
+    // A plugin or theme from git that comes back with the user's changes says so, and its tip lists the files.
+    const auto withChanges = [&](QVariantMap row, const QString &kind, const QString &name) {
+        const QString changes = RestoreSteps::changesTo(package, kind, name);
+        for (int i = 0; i < items.size() && !changes.isEmpty(); ++i)
+            if (items[i].toObject().value("id").toString() == changes) {
+                loadMembers();
+                row["detail"] = tr("%1, %2").arg(row["detail"].toString(), tr("with your changes to %Ln files", nullptr, int(m_paths.value(i).size())));
+                row["about"] = aboutItem(i, row["about"].toString());
+            }
+        return row;
+    };
     const QString hereId = QStringLiteral("here:%1").arg(step);
     QVariantList here;
     for (const List &list : lists) {
@@ -596,9 +614,10 @@ QVariantList RestoreFlow::checklist() const
                     if (m_present.contains(id))
                         here << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()}, {"detail", QString()}, {"hardware", false}, {"here", true}, {"parent", hereId}};
                     else
-                        rows << QVariantMap{{"id", id}, {"label", plugin.value("name").toString()},
-                                            {"detail", tr("plugin from %1").arg(plugin.value("url").toString())}, {"hardware", false},
-                                            {"ticked", ticked.contains(id)}, {"about", plugin.value("description").toString()}};
+                        rows << withChanges({{"id", id}, {"label", plugin.value("name").toString()},
+                                             {"detail", tr("plugin from %1").arg(plugin.value("url").toString())}, {"hardware", false},
+                                             {"ticked", ticked.contains(id)}, {"about", plugin.value("description").toString()}},
+                                            QStringLiteral("plugins"), plugin.value("name").toString());
                 }
             }
             continue;
@@ -627,15 +646,15 @@ QVariantList RestoreFlow::checklist() const
             on = some == all;
             partial = some > 0 && some < all;
         }
-        rows << QVariantMap{{"id", choice.id}, {"label", choice.label}, {"detail", choice.detail}, {"hardware", false},
-                            {"ticked", on}, {"partial", partial}, {"parent", choice.parent}, {"group", group}, {"about", choice.about}};
+        const QVariantMap row{{"id", choice.id}, {"label", choice.label}, {"detail", choice.detail}, {"hardware", false},
+                              {"ticked", on}, {"partial", partial}, {"parent", choice.parent}, {"group", group}, {"about", choice.about}};
+        rows << (choice.id.startsWith(QLatin1String("theme:")) ? withChanges(row, QStringLiteral("themes"), choice.id.section(':', 1)) : row);
     }
     if (!here.isEmpty())
         rows << QVariantMap{{"id", hereId}, {"label", tr("Already on this computer")},
                             {"detail", tr("%Ln already here", nullptr, int(here.size()))},
                             {"group", true}, {"here", true}, {"hardware", false}}
              << here;
-    const QJsonArray items = package.manifest.value("items").toArray();
     for (int i = 0; i < items.size(); ++i) {
         const QJsonObject item = items[i].toObject();
         const QString id = item.value("id").toString();
@@ -672,4 +691,26 @@ QVariantMap RestoreFlow::preview() const
     for (const auto &[before, after] : preview.renamed)
         renamed << before + QStringLiteral(" → ") + after;
     return {{"from", from}, {"rewritten", preview.rewritten}, {"renamed", renamed}, {"notRewritten", preview.notRewritten}};
+}
+
+QVariantMap RestoreFlow::changes() const
+{
+    if (m_steps.step() != RestoreSteps::Settings || m_changes.isEmpty())
+        return {};
+    Restore::Changes all;
+    const QStringList ticked = m_steps.items();
+    for (const QString &id : ticked) {
+        const Restore::Changes these = m_changes.value(id);
+        all.replaced += these.replaced;
+        all.added += these.added;
+        all.kept += these.kept;
+    }
+    for (QStringList *paths : {&all.replaced, &all.added, &all.kept}) {
+        paths->sort();
+        for (QString &path : *paths)
+            path.prepend(QLatin1String("~/"));
+    }
+    // The theme is switched on with Omarchy's switches, so it comes and goes with their tick.
+    const QString theme = ticked.contains(QLatin1String("omarchy.state")) ? m_steps.package().manifest.value("theme").toString() : QString();
+    return {{"replaced", all.replaced}, {"added", all.added}, {"kept", all.kept}, {"theme", theme}};
 }

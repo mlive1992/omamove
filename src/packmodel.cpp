@@ -73,6 +73,32 @@ QJsonArray pluginPlaces(const QString &home, const QList<SystemFacts::Source> &p
 
 }  // namespace
 
+// A row whose every file holds a token is locked like a secret, and ticks itself once the
+// package is encrypted, when it would have been ticked without one.
+void PackModel::lockTokens(Entry *entry)
+{
+    if (entry->secret || entry->item.tokens.isEmpty() || entry->item.tokens.size() < entry->item.files)
+        return;
+    entry->wanted = entry->selected;
+    entry->secret = true;
+    entry->selected = false;
+}
+
+Scanner::Item PackModel::packed(const Entry &entry) const
+{
+    Scanner::Item item = entry.item;
+    if (m_encrypted)
+        return item;
+    for (const Scanner::Token &token : entry.item.tokens) {
+        item.paths.removeAll(token.path);
+        if (!item.tree.isEmpty())
+            item.excluded << token.path;
+        item.size -= token.size;
+        --item.files;
+    }
+    return item;
+}
+
 void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject &catalogue,
                             const SystemFacts::Lists &lists, const QString &noted, const QString &home)
 {
@@ -88,6 +114,7 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
         if (item.large)
             entry.tags << QStringLiteral("large");
         entry.selected = !entry.secret && !item.hardware && item.group != QLatin1String("other");
+        lockTokens(&entry);
         entries << entry;
     }
 
@@ -126,37 +153,50 @@ void PackModel::setContents(const QList<Scanner::Item> &items, const QJsonObject
     addList("reinstall.webapps", QT_TR_NOOP("Web apps"), "webapps.json", QJsonDocument(webApps).toJson(), int(webApps.size()), icons);
 
     const auto addSources = [&](const QString &kind, const QList<SystemFacts::Source> &sources, const QString &label,
-                                const QString &madeLabel, const QString &folder) {
+                                const QString &madeLabel, const QString &changedLabel, const QString &folder) {
         QJsonArray listed;
         for (const SystemFacts::Source &source : sources) {
             if (source.kind != QLatin1String("hand-made")) {
                 QJsonObject entry{{"name", source.name}, {"kind", source.kind}, {"url", source.url}, {"target", source.target}};
                 if (const QString about = manifest(home, folder + '/' + source.name).value("description").toString(); !about.isEmpty())
                     entry.insert("description", about);
+                if (!source.commit.isEmpty())
+                    entry.insert("commit", source.commit);
                 listed.append(entry);
-                continue;
+                if (source.changed.isEmpty())
+                    continue;
             }
+            // Packed as files: one made by hand whole, one from git only where the user changed it.
+            const bool changed = !source.changed.isEmpty();
             Scanner::Item item;
-            item.id = QStringLiteral("handmade.%1.%2").arg(kind, source.name);
+            item.id = QStringLiteral("%1.%2.%3").arg(changed ? QStringLiteral("changes") : QStringLiteral("handmade"), kind, source.name);
             item.group = QStringLiteral("reinstall");
             item.label = source.name;
             item.travel = QStringLiteral("copy");
-            item.tree = folder + '/' + source.name;
+            if (changed) {
+                item.hint = changedLabel;
+                for (const QString &file : source.changed)
+                    item.paths << folder + '/' + source.name + '/' + file;
+            } else {
+                item.tree = folder + '/' + source.name;
+            }
             Scanner::forEachFile(home, item, [&](const QString &rel) {
                 item.size += QFileInfo(home + '/' + rel).size();
                 ++item.files;
             });
             Entry entry;
             entry.item = item;
-            entry.detail = madeLabel;
+            entry.detail = changed ? changedLabel : madeLabel;
             entry.tags << QStringLiteral("handmade");
             entry.selected = true;
+            Scanner::findTokens(home, &entry.item);
+            lockTokens(&entry);
             entries << entry;
         }
         addList("reinstall." + kind, label, kind + ".json", QJsonDocument(listed).toJson(), int(listed.size()));
     };
-    addSources("plugins", lists.plugins, QT_TR_NOOP("Plugins"), QT_TR_NOOP("Plugin made by hand"), ".config/omarchy/plugins");
-    addSources("themes", lists.themes, QT_TR_NOOP("Themes"), QT_TR_NOOP("Theme made by hand"), ".config/omarchy/themes");
+    addSources("plugins", lists.plugins, QT_TR_NOOP("Plugins"), QT_TR_NOOP("Plugin made by hand"), QT_TR_NOOP("Your changes to this plugin"), ".config/omarchy/plugins");
+    addSources("themes", lists.themes, QT_TR_NOOP("Themes"), QT_TR_NOOP("Theme made by hand"), QT_TR_NOOP("Your changes to this theme"), ".config/omarchy/themes");
 
     // Not choices: what's only written down travels always, and so do the apps' launcher names,
     // which the restore shows each app by.
@@ -266,6 +306,19 @@ bool PackModel::shown(int row) const
     return true;
 }
 
+QString PackModel::itemDetail(const Row &row) const
+{
+    if (row.kind == QLatin1String("item") && m_entries[row.entry].count >= 0)
+        return tr("%Ln to reinstall", nullptr, m_entries[row.entry].count);
+    if (const int differs = row.kind == QLatin1String("item") ? m_entries[row.entry].item.differs : -1; differs >= 0) {
+        QString hint = differs > 0 ? tr("%Ln lines changed", nullptr, differs) : tr("added by you");
+        if (const QString &by = m_entries[row.entry].neededBy; !by.isEmpty())
+            hint = tr("%1, %2").arg(hint, tr("needed by %1").arg(by));
+        return row.detail.isEmpty() ? hint : tr("%1, %2").arg(row.detail, hint);
+    }
+    return translated(row.detail);
+}
+
 QVariant PackModel::data(const QModelIndex &index, int role) const
 {
     if (!index.isValid() || index.row() >= m_rows.size())
@@ -294,16 +347,15 @@ QVariant PackModel::data(const QModelIndex &index, int role) const
         return row.depth;
     case LabelRole:
         return translated(row.label);
-    case DetailRole:
-        if (row.kind == QLatin1String("item") && m_entries[row.entry].count >= 0)
-            return tr("%Ln to reinstall", nullptr, m_entries[row.entry].count);
-        if (const int differs = row.kind == QLatin1String("item") ? m_entries[row.entry].item.differs : -1; differs >= 0) {
-            QString hint = differs > 0 ? tr("%Ln lines changed", nullptr, differs) : tr("added by you");
-            if (const QString &by = m_entries[row.entry].neededBy; !by.isEmpty())
-                hint = tr("%1, %2").arg(hint, tr("needed by %1").arg(by));
-            return row.detail.isEmpty() ? hint : tr("%1, %2").arg(row.detail, hint);
-        }
-        return translated(row.detail);
+    case DetailRole: {
+        const QString detail = itemDetail(row);
+        if (row.kind != QLatin1String("item") || m_encrypted || m_entries[row.entry].item.tokens.isEmpty())
+            return detail;
+        const Entry &entry = m_entries[row.entry];
+        const QString held = entry.secret ? tr("needs encryption: %1").arg(translated(entry.item.tokens.first().kind))
+                                          : tr("%Ln files need encryption", nullptr, int(entry.item.tokens.size()));
+        return detail.isEmpty() ? held : tr("%1, %2").arg(detail, held);
+    }
     case TagsRole: {
         QVariantList tags;
         for (auto it = tagCounts.begin(); it != tagCounts.end(); ++it)
@@ -399,6 +451,16 @@ QString PackModel::preview(int row) const
     if (row < 0 || row >= m_rows.size() || m_rows[row].kind != QLatin1String("item"))
         return {};
     const Scanner::Item &item = m_entries[m_rows[row].entry].item;
+    // Which file holds what, and where; never the value.
+    if (!item.tokens.isEmpty() && !m_encrypted) {
+        QStringList lines{tr("Only an encrypted package can hold these:")};
+        const int shown = 12;
+        for (const Scanner::Token &token : item.tokens.mid(0, shown))
+            lines << tr("~/%1, line %2: %3").arg(token.path, QLocale().toString(token.line), translated(token.kind));
+        if (item.tokens.size() > shown)
+            lines << tr("and %Ln more", nullptr, int(item.tokens.size()) - shown);
+        return lines.join('\n');
+    }
     if (item.differs < 0 && !item.hint.isEmpty())
         return contents(item);
     if (item.differs < 0 || item.paths.size() != 1)
@@ -491,7 +553,7 @@ qint64 PackModel::selectedSize() const
     qint64 size = 0;
     for (const Entry &entry : m_entries)
         if (entry.selected)
-            size += entry.item.size;
+            size += packed(entry).size;
     return size;
 }
 
@@ -520,10 +582,9 @@ void PackModel::setEncrypted(bool encrypted)
     if (encrypted == m_encrypted)
         return;
     m_encrypted = encrypted;
-    if (!encrypted)
-        for (Entry &entry : m_entries)
-            if (entry.secret)
-                entry.selected = false;
+    for (Entry &entry : m_entries)
+        if (entry.secret)
+            entry.selected = encrypted && entry.wanted;
     emit encryptedChanged();
     refresh();
 }
@@ -533,8 +594,18 @@ QList<Scanner::Item> PackModel::selectedItems() const
     QList<Scanner::Item> items;
     for (const Entry &entry : m_entries)
         if (entry.selected && (entry.item.files > 0 || !entry.item.tree.isEmpty()))
-            items << entry.item;
+            items << packed(entry);
     return items;
+}
+
+int PackModel::heldBackCount() const
+{
+    int count = 0;
+    if (!m_encrypted)
+        for (const Entry &entry : m_entries)
+            if (entry.selected || entry.wanted)
+                count += int(entry.item.tokens.size());
+    return count;
 }
 
 QVariantList PackModel::packingGroups() const

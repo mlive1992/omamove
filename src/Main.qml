@@ -210,7 +210,7 @@ ApplicationWindow {
                 else if (step === 0)
                     keys = [{ keys: "Enter", action: qsTr("Go on to the snapshot") },
                             { keys: "G", action: qsTr("Restore onto a computer in use") },
-                            { keys: "F", action: qsTr("Show or hide the rewritten files") }, back]
+                            { keys: "F", action: qsTr("Show or hide the list of files") }, back]
                 else if (step === 1)
                     keys = [{ keys: "Enter", action: qsTr("Take the snapshot, then go on") },
                             { keys: "G", action: qsTr("Go on without a snapshot") }, details]

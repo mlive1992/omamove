@@ -38,6 +38,7 @@
 #include "secret.h"
 #include "systemfacts.h"
 #include "theme.h"
+#include "tokens.h"
 #include "translator.h"
 
 namespace {
@@ -279,7 +280,13 @@ QString packForSteps(const QString &dir, QStringList *items, const QString &pass
     monitors.hardware = true;
     monitors.paths = {".config/hypr/monitors.lua"};
     monitors.needs = {"omarchy.state"};  // stands in for a file hyprland.lua loads
-    packed << mine << icons << monitors;
+    put(old, ".config/omarchy/plugins/clock/Main.qml", "Text {}\n");
+    Scanner::Item clock;
+    clock.id = "changes.plugins.clock";
+    clock.group = "reinstall";
+    clock.travel = "copy";
+    clock.paths = {".config/omarchy/plugins/clock/Main.qml"};
+    packed << mine << icons << monitors << clock;
     PackageWriter::Options options = packOptions(old, dir + "/package");
     options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}, {"theme", "mine"}, {"iconSet", "arcade"}};
     options.password = password;
@@ -2229,6 +2236,198 @@ private slots:
         QVERIFY(!Restore::inSandbox(dir.filePath("missing")));
     }
 
+    void tokensAreFoundByWhatTheyLookLike() {
+        const QString a40(40, 'a');
+        const auto kind = [](const QString &line, bool guide = false) { return Tokens::find(line.toUtf8(), guide).kind; };
+        // Put together here, so no line of this file looks like a real one.
+        const QMap<QString, QString> held{
+            {"export GITHUB_TOKEN=gh" "p_" + a40.mid(4) + "1234", "GitHub token"},
+            {"-----BEGIN OPENSSH PRIVATE " "KEY-----", "private key"},
+            {"key = sk" "-ant-api03-" + a40 + "7", "API key"},
+            {"url = https://me:hunter" "22@example.org/r.git", "password in a web address"},
+            {"\"apiKey\": \"9f8e7d6c" "5b4a39281706\"", "token or key"},
+            {"api_token: abc123" "def456ghi", "token or key"},
+            {"password = \"correct" "horse\"", "password"},
+            {"export DB_PASSWORD=correct" "horse", "password"},
+        };
+        for (auto it = held.begin(); it != held.end(); ++it)
+            QVERIFY2(kind(it.key()) == it.value(), qPrintable(it.key() + " -> " + kind(it.key())));
+        // Where a secret is kept, a stand-in for one, or a word that only looks like one.
+        for (const QString &line : {QString("export GITHUB_TOKEN=$(pass show github)"), QString("token = $GITHUB_TOKEN_2026_LONG"),
+                                    QString("api_key: YOUR_API_KEY_123"), QString("api_key = your-api-key-123456"), QString("--password-store=gnome-libsecret"),
+                                    QString("max_tokens = 1234567890123"), QString("\"voice\": \"sk-SK-Chirp3-HD-Achernar\""), QString("password: required"),
+                                    QString("password = \"$DB_PASS\""), QString("https://example.com:8080/@me"), QString("tokenizer = bert-base-uncased-2024")})
+            QVERIFY2(kind(line).isEmpty(), qPrintable(line + " -> " + kind(line)));
+        // A guide's "password = ..." is an example; a token in a known format isn't.
+        QVERIFY(kind("password = \"correct" "horse\"", true).isEmpty());
+        QCOMPARE(kind("gh" "p_" + a40.mid(4) + "1234", true), QString("GitHub token"));
+        QCOMPARE(Tokens::find("a\nb\nexport DB_PASSWORD=correct" "horse\n").line, 3);
+        QTemporaryDir dir;
+        QVERIFY(put(dir.path(), "binary", QByteArray("\0DB_PASSWORD=correct" "horse\n", 27)));
+        QCOMPARE(Tokens::findIn(dir.filePath("binary")).line, 0);
+    }
+
+    // A settings file with a token only goes into an encrypted package, and the rest of its row goes either way.
+    void filesWithTokensNeedEncryption() {
+        QTemporaryDir dir;
+        const QString home = dir.filePath("home"), omarchy = dir.filePath("omarchy");
+        const QByteArray secret = "export DB_PASSWORD=correct" "horse\n";
+        put(home, ".bashrc", "alias g=git\n" + secret);
+        put(home, ".config/starship.toml", "format = 1\n");
+        put(home, ".config/hypr/extra.lua", "-- " + secret);
+        put(home, ".config/thing/conf", secret);
+        put(home, ".config/thing/extensions/code.js", secret);  // downloaded code isn't the user's
+        put(home, ".claude/projects/x/s.jsonl", secret);        // nor are conversations read
+        put(home, "Docs/notes.txt", secret);                    // or personal files
+        PackModel model;
+        const QJsonObject catalogue = Scanner::loadCatalogue();
+        model.setContents(Scanner::scan(catalogue, home, omarchy + "/config"), catalogue, {}, {}, home);
+        const auto packed = [&] {
+            QStringList files;
+            for (const Scanner::Item &item : model.selectedItems())
+                Scanner::forEachFile(home, item, [&](const QString &rel) { files << rel; });
+            files.sort();
+            return files;
+        };
+        const auto rowOf = [&](const QString &label) {
+            for (int row = 0; row < model.rowCount(); ++row)
+                if (model.data(model.index(row), PackModel::LabelRole).toString() == label)
+                    return row;
+            return -1;
+        };
+        const auto get = [&](const QString &label, int role) { return model.data(model.index(rowOf(label)), role); };
+        model.toggle(rowOf(".config/thing"));
+        QCOMPARE(packed(), QStringList({".claude/projects/x/s.jsonl", ".config/starship.toml", ".config/thing/extensions/code.js", "Docs/notes.txt"}));
+        QCOMPARE(model.heldBackCount(), 3);
+        QCOMPARE(get("Shell, starship, git, tmux", PackModel::DetailRole).toString(), QString("1 files need encryption"));
+        QCOMPARE(model.preview(rowOf("Shell, starship, git, tmux")), QString("Only an encrypted package can hold these:\n~/.bashrc, line 2: password"));
+        // A row with nothing else in it is locked, and ticks itself once the package is encrypted.
+        QVERIFY(get("hypr/extra.lua", PackModel::LockedRole).toBool());
+        QCOMPARE(get("hypr/extra.lua", PackModel::DetailRole).toString(), QString("added by you, needs encryption: password"));
+        const qint64 without = model.selectedSize();
+        model.setEncrypted(true);
+        QCOMPARE(packed(), QStringList({".bashrc", ".claude/projects/x/s.jsonl", ".config/hypr/extra.lua", ".config/starship.toml", ".config/thing/conf",
+                                        ".config/thing/extensions/code.js", "Docs/notes.txt"}));
+        QCOMPARE(model.heldBackCount(), 0);
+        QVERIFY(model.selectedSize() > without);
+        model.setEncrypted(false);
+        QVERIFY(!packed().contains(".bashrc") && !packed().contains(".config/hypr/extra.lua"));
+        QCOMPARE(model.selectedSize(), without);
+    }
+
+    // The user's changes to a git plugin come back over the version they were made on, and Undo takes them out.
+    void pluginChangesComeBack() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        qputenv("GIT_CONFIG_GLOBAL", "/dev/null");
+        const auto git = [](const QString &folder, const QStringList &arguments) {
+            QProcess process;
+            process.start("git", QStringList{"-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"} + arguments);
+            process.waitForFinished();
+            return process.exitCode() == 0 ? QString::fromUtf8(process.readAllStandardOutput()).trimmed() : QString("failed");
+        };
+        const QString old = dir.filePath("home/alex"), plugins = ".config/omarchy/plugins/";
+        const QString upstream = dir.filePath("fake/repos/weather.git"), mine = old + '/' + plugins + "weather";
+        put(upstream, "manifest.json", R"({"id":"acme.weather"})");
+        put(upstream, "Main.qml", "one\n");
+        put(upstream, "Other.qml", "one\n");
+        git(upstream, {"init", "-q"});
+        git(upstream, {"add", "."});
+        git(upstream, {"commit", "-qm", "one"});
+        const QString first = git(upstream, {"rev-parse", "HEAD"});
+        QDir().mkpath(old + '/' + plugins);
+        QCOMPARE(git(dir.path(), {"clone", "-q", upstream, mine}), QString());
+        git(mine, {"remote", "set-url", "origin", "https://example.com/weather.git"});
+        QVERIFY(SystemFacts::sources(old, ".config/omarchy/plugins").value(0).changed.isEmpty());
+        // A commit of the user's own, and a file never committed.
+        put(mine, "Main.qml", "mine\n");
+        git(mine, {"commit", "-qam", "mine"});
+        put(mine, "Extra ü.qml", "extra\n");
+        // Meanwhile the plugin itself moves on, in the same file and another.
+        put(upstream, "Main.qml", "two\n");
+        put(upstream, "Other.qml", "two\n");
+        git(upstream, {"commit", "-qam", "two"});
+
+        SystemFacts::Lists lists;
+        lists.plugins = SystemFacts::sources(old, ".config/omarchy/plugins");
+        QCOMPARE(lists.plugins.value(0).changed, QStringList({"Extra ü.qml", "Main.qml"}));
+        QCOMPARE(lists.plugins.value(0).commit, first);
+        PackModel model;
+        model.setContents({}, Scanner::loadCatalogue(), lists, {}, old);
+        PackageWriter::Options options = packOptions(old, dir.filePath("package"));
+        options.header = {{"home", old}, {"omarchyVersion", "4.6.1"}};
+        options.report = model.report();
+        QCOMPARE(PackageWriter::pack(model.selectedItems(), options).status, PackageWriter::Result::Done);
+
+        const auto restoreInto = [&](const QString &name, const std::function<void(RestoreSteps &, const QString &)> &check) {
+            const QString home = dir.filePath("home/" + name);
+            QDir().mkpath(home);
+            fakeCommands(dir.path(), home);
+            write(dir.filePath("bin/omarchy-plugin-add"), QString("#!/bin/bash\ngit clone -q '%1' '%2/%3weather'\n").arg(upstream, home, plugins).toUtf8());
+            RestoreSteps steps({home, home + "/.local/state/omamove/restore", dir.filePath("omarchy"), dir.filePath("skel")});
+            QString error;
+            QVERIFY2(steps.start(dir.filePath("package/test-2026-12-12.omamove"), {"reinstall.plugins", "plugin:weather", "changes.plugins.weather"}, &error), qPrintable(error));
+            while (steps.step() != RestoreSteps::PluginsThemes) {
+                QVERIFY(runStep(steps));
+                steps.next();
+            }
+            QVERIFY(runStep(steps));
+            check(steps, home + '/' + plugins + "weather/");
+        };
+        restoreInto("anna", [&](RestoreSteps &steps, const QString &folder) {
+            QCOMPARE(readFile(folder + "Main.qml"), QByteArray("mine\n"));
+            QCOMPARE(readFile(folder + "Extra ü.qml"), QByteArray("extra\n"));
+            QCOMPARE(readFile(folder + "Other.qml"), QByteArray("one\n"));
+            QCOMPARE(steps.outcome(RestoreSteps::PluginsThemes).notes, QStringList({"weather is at the version you changed, not its newest one."}));
+            steps.undoAll();
+            QCOMPARE(readFile(folder + "Main.qml"), QByteArray("one\n"));
+            QVERIFY(!QFileInfo::exists(folder + "Extra ü.qml"));
+        });
+        // The version they were made on is gone from the repository: the plugin comes as it is, and that's said.
+        QDir(upstream + "/.git").removeRecursively();
+        git(upstream, {"init", "-q"});
+        git(upstream, {"add", "."});
+        git(upstream, {"commit", "-qm", "new start"});
+        restoreInto("bert", [&](RestoreSteps &steps, const QString &folder) {
+            QCOMPARE(readFile(folder + "Main.qml"), QByteArray("two\n"));
+            QVERIFY(!QFileInfo::exists(folder + "Extra ü.qml"));
+            QVERIFY(steps.outcome(RestoreSteps::PluginsThemes).notes.value(0).startsWith("Your changes to weather weren't used"));
+        });
+        qunsetenv("GIT_CONFIG_GLOBAL");
+        qputenv("PATH", path);
+    }
+
+    // What the settings step says it will do is what it then does.
+    void changesAreWhatTheRestoreDoes() {
+        QTemporaryDir dir;
+        QStringList ids;
+        const PackageReader::Package package = PackageReader::open(packOldHome(dir.path(), &ids));
+        Restore::Options options;
+        const QString home = freshHome(dir.path(), &options);
+        options.items = {"apps.app", "agents.claude"};
+        const QMap<QString, QString> before = snapshot(home);
+        const QHash<QString, Restore::Changes> said = Restore::changes(package, options);
+        QCOMPARE(snapshot(home), before);
+        QCOMPARE(said.value("apps.app").replaced, QStringList({".config/app/settings.conf"}));
+        QCOMPARE(said.value("apps.app").kept, QStringList({".config/app/keep.conf"}));
+        QStringList added = said.value("apps.app").added;
+        added.sort();
+        QCOMPARE(added, QStringList({".config/app/current", ".config/app/icon.bin"}));
+        QCOMPARE(said.value("agents.claude").added.size(), 1);
+        const Restore::Result result = Restore::restore(package, options);
+        QCOMPARE(result.status, Restore::Result::Done);
+        QCOMPARE(result.written, 4);
+        QCOMPARE(result.skipped.size(), 1);
+        for (const QString &rel : said.value("agents.claude").added + said.value("apps.app").added)
+            QVERIFY2(QFileInfo::exists(home + '/' + rel), qPrintable(rel));
+        // A link that already points there is left alone, even where Omarchy has one of its own.
+        put(dir.path(), "omarchy/config/app/current", "x");
+        options.journal = dir.filePath("journal2");
+        QVERIFY(Restore::changes(package, options).value("apps.app").kept.contains(".config/app/current"));
+        QCOMPARE(Restore::changes(package, options).value("apps.app").replaced, QStringList({".config/app/settings.conf"}));
+        QCOMPARE(Restore::restore(package, options).written, 1);
+    }
+
     void diagnosticLogIsPrivate() {
         QStandardPaths::setTestModeEnabled(true);
         QTemporaryDir data;
@@ -2679,6 +2878,20 @@ private slots:
 
         // Settings: the monitors were made for the old computer, so they start unticked.
         QCOMPARE(restore.step(), int(RestoreSteps::Settings));
+        // What will change is said first, and follows the ticks; F lists the files.
+        auto *willChange = item(window->contentItem(), "willChange");
+        QTRY_VERIFY(willChange->isVisible());
+        const QStringList adds = restore.changes().value("added").toStringList();
+        QCOMPARE(adds, QStringList({"~/.config/app/paths.conf", "~/.config/app/settings.conf", "~/.local/state/omarchy/settings/font"}));
+        auto *willChangeText = item(window->contentItem(), "willChangeText");
+        QCOMPARE(willChangeText->property("text").toString(), QString("3 files are added. The theme becomes mine."));
+        QTest::keyClick(window, Qt::Key_F);
+        QVERIFY(willChange->property("open").toBool());
+        shot(window, "r5-settings");
+        QTest::keyClick(window, Qt::Key_F);
+        restore.setTicked("omarchy.state", false);
+        QTRY_COMPARE(willChangeText->property("text").toString(), QString("2 files are added."));
+        restore.setTicked("omarchy.state", true);
         bool monitorsTicked = true;
         for (const QVariant &row : restore.checklist())
             if (row.toMap().value("id") == "omarchy.monitors")
@@ -2919,6 +3132,8 @@ private slots:
         put(dir.filePath("omarchy/config"), "hypr/hyprland.lua", "-- Omarchy's\n");
         put(dir.filePath("home"), ".config/hypr/hyprland.lua", "require(\"hypr.my-rules\")\n");
         put(dir.filePath("home"), ".local/state/omarchy/toggles/screensaver-off", "");
+        put(dir.filePath("home"), ".bashrc", "export DB_PASSWORD=correct" "horse\n");
+        put(dir.filePath("home"), ".config/starship.toml", "format = 1\n");
         put(dir.filePath("home"), ".local/state/omarchy/toggles/hypr/bar-glassy.lua", "x\n");
         put(dir.filePath("home"), ".local/state/omarchy/current/theme.name", "gruvbox\n");
         put(dir.filePath("home"), ".config/omarchy/backgrounds/gruvbox/a.jpg", "jpeg");
@@ -3003,6 +3218,7 @@ private slots:
         QTRY_VERIFY(button->isEnabled());
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
+        QVERIFY(item(window->contentItem(), "heldBack")->isVisible());
         shot(window, "p2-choose");
         // Omarchy's settings show each changed file by name, with how much changed.
         QAbstractItemModel *model = backend.model();
